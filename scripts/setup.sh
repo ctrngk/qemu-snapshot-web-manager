@@ -38,7 +38,7 @@ echo ""
 info "Step 1/3 — Checking dependencies..."
 
 MISSING=()
-for pkg in libmicrohttpd libvirt jansson; do
+for pkg in libmicrohttpd libvirt jansson libxml-2.0; do
     if pkg-config --exists "$pkg" 2>/dev/null; then
         ver=$(pkg-config --modversion "$pkg")
         ok "$pkg $ver"
@@ -55,7 +55,10 @@ if [ ${#MISSING[@]} -gt 0 ]; then
     if [ -f /etc/fedora-release ] || [ -f /etc/redhat-release ]; then
         PKGS=()
         for pkg in "${MISSING[@]}"; do
-            PKGS+=("${pkg}-devel")
+            case "$pkg" in
+                libxml-2.0) PKGS+=("libxml2-devel") ;;
+                *) PKGS+=("${pkg}-devel") ;;
+            esac
         done
         # Also ensure compiler and tools are present
         sudo dnf install -y gcc make pkg-config "${PKGS[@]}"
@@ -65,14 +68,22 @@ if [ ${#MISSING[@]} -gt 0 ]; then
         for pkg in "${MISSING[@]}"; do
             case "$pkg" in
                 jansson) PKGS+=("libjansson-dev") ;;
-                *)       PKGS+=("lib${pkg}-dev") ;;
+                libxml-2.0) PKGS+=("libxml2-dev") ;;
+                *) PKGS+=("${pkg}-dev") ;;
             esac
         done
         sudo apt-get update -qq
         sudo apt-get install -y gcc make pkg-config "${PKGS[@]}"
 
     elif command -v brew &>/dev/null; then
-        brew install "${MISSING[@]}" pkg-config
+        PKGS=()
+        for pkg in "${MISSING[@]}"; do
+            case "$pkg" in
+                libxml-2.0) PKGS+=("libxml2") ;;
+                *) PKGS+=("$pkg") ;;
+            esac
+        done
+        brew install "${PKGS[@]}" pkg-config
 
     else
         fail "Cannot auto-install on this OS. Please install: ${MISSING[*]}"

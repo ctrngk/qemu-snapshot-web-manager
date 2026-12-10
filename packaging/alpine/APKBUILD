@@ -6,8 +6,8 @@ pkgdesc="QEMU Snapshot Web Manager"
 url="https://github.com/ctrngk/qemu-snapshot-web-manager"
 arch="x86_64 aarch64"
 license="MIT"
-depends="libmicrohttpd libvirt jansson"
-makedepends="gcc make pkgconf libmicrohttpd-dev libvirt-dev jansson-dev linux-headers"
+depends="libmicrohttpd libvirt jansson libxml2 qemu-img"
+makedepends="gcc make pkgconf libmicrohttpd-dev libvirt-dev jansson-dev libxml2-dev linux-headers"
 source=""
 
 build() {

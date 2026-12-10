@@ -10,6 +10,7 @@ char *html_escape(const char *raw);
  * Each item triggers selectVm(name) on click and loads snapshot tree.
  * Returns malloc'd HTML string. */
 char *render_vm_list(vm_info_t **vms, int count);
+char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm);
 
 /* Render snapshot detail panel for a selected snapshot.
  * Includes revert/delete/merge action buttons with HTMX attributes.

@@ -41,6 +41,12 @@ typedef enum {
     GUEST_OS_UNKNOWN
 } guest_os_t;
 
+typedef enum {
+    VM_CLONE_TPM_UNSPECIFIED,
+    VM_CLONE_TPM_NEW,
+    VM_CLONE_TPM_NONE
+} vm_clone_tpm_t;
+
 /* ─── Backend vtable ─── */
 typedef struct vm_backend {
     const char *name;   /* "libvirt" or "utm" */
@@ -59,6 +65,10 @@ typedef struct vm_backend {
     int  (*vm_force_stop)(const char *vm_name); /* immediate power off */
     int  (*vm_pause)(const char *vm_name);
     int  (*vm_resume)(const char *vm_name);
+    int  (*vm_clone_has_tpm)(const char *vm_name, const char *uuid);
+    int  (*vm_clone)(const char *vm_name, const char *uuid, const char *new_name,
+                     vm_clone_tpm_t tpm);
+    int  (*vm_delete)(const char *vm_name, const char *uuid);
 
     /* Snapshot operations */
     int  (*list_snapshots)(const char *vm_name, snapshot_node_t **tree);

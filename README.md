@@ -19,6 +19,7 @@
 - **Cross-OS auto-mount** — one-click setup detects guest OS and installs the appropriate service: systemd timer (Linux), OpenRC init script (Alpine), scheduled task (Windows), rc.d service (FreeBSD), or launchd plist (macOS)
 - **Guest agent integration** — mount and unmount shared folders inside VMs through QEMU guest agent, with OS-specific installation help when the agent is missing
 - **VM lifecycle controls** — start, stop, pause, resume, and force-stop virtual machines
+- **VM cloning and deletion** — clone a shut-off VM with its internal snapshots and external disk chains, or delete the VM and its owned storage from the web UI
 - **Dirty state tracking** — warns when VM state has diverged from the last snapshot before reverting
 - **Real-time status updates** — keeps the UI in sync with VM state changes
 - **Cross-platform guest support** — detects guest OS automatically; Linux host (libvirt/KVM) with experimental macOS host support (libvirt/HVF)
@@ -96,9 +97,9 @@ sudo systemctl enable --now qswm.socket qswm-idle.timer
 ```bash
 # Install dependencies
 # Fedora/RHEL:
-sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel systemd-devel
+sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel qemu-img systemd-devel
 # macOS:
-brew install libmicrohttpd libvirt jansson pkg-config
+brew install libmicrohttpd libvirt jansson libxml2 qemu pkg-config
 
 # Build
 git clone https://github.com/ctrngk/qemu-snapshot-web-manager.git
@@ -152,6 +153,12 @@ The interface uses a three-panel layout:
 - **Revert** — restore a VM to a previous snapshot state
 - **Delete** — remove a snapshot from the tree
 - **Merge** — flatten an external snapshot back into its backing file via block commit
+
+### Clone or delete a VM
+
+Shut down the VM, then use **Clone VM** or **Delete VM** on its row in the left panel. Enter a new name for a clone. If the source uses a TPM, choose **New TPM** or **No TPM**. To delete a VM and its owned disks, type its existing name to confirm.
+
+These actions are built into qswm for local libvirt VMs with file-backed raw or qcow2 disks. The same workflow applies on ZFS, ext4, and Btrfs. See the [VM storage guide](docs/user-guide.md#cloning-a-vm) for supported storage, snapshot behavior, and systemd permissions for disks on a custom mount.
 
 ### Internal vs external snapshots
 
@@ -226,6 +233,8 @@ Boot → qswm.socket (listening, zero resources)
 | `POST` | `/api/vms/{name}/pause` | Pause VM |
 | `POST` | `/api/vms/{name}/resume` | Resume paused VM |
 | `POST` | `/api/vms/{name}/force-stop` | Force-stop VM (destroy) |
+| `POST` | `/api/vms/{name}/clone` | Clone a shut-off VM and its snapshot history |
+| `POST` | `/api/vms/{name}/delete` | Delete a shut-off VM and its owned disks |
 | `POST` | `/api/vms/{name}/convert-nvram` | Convert UEFI NVRAM to qcow2 format |
 | `GET` | `/api/vms/{name}/snapshots` | Snapshot tree (JSON) |
 | `GET` | `/api/vms/{name}/snapshots/{snap}` | Snapshot detail (HTML) |
@@ -263,7 +272,7 @@ Boot → qswm.socket (listening, zero resources)
 
 ```bash
 # Install dependencies (Fedora)
-sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel systemd-devel
+sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel qemu-img systemd-devel
 
 # Start dev server (auto-rebuilds on file changes)
 ./scripts/dev.sh

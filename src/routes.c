@@ -192,6 +192,75 @@ static enum MHD_Result handle_list_vms(struct MHD_Connection *conn)
     return ret;
 }
 
+static enum MHD_Result vm_storage_message(struct MHD_Connection *conn, unsigned int status,
+                                          const char *message, const char *trigger)
+{
+    char *html = status == MHD_HTTP_OK ? render_success(message) : render_error(message);
+    enum MHD_Result result = send_html_trigger(conn, status, html, trigger);
+    free(html);
+    return result;
+}
+
+static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char *vm,
+                                         int deleting, int show_form, const char *body)
+{
+    vm_backend_t *backend = backend_get();
+    if (!backend || (deleting ? !backend->vm_delete : !backend->vm_clone))
+        return send_404(conn);
+
+    if (show_form) {
+        const char *uuid = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "uuid");
+        if (!uuid)
+            return send_404(conn);
+        int has_tpm = !deleting && backend->vm_clone_has_tpm
+                    ? backend->vm_clone_has_tpm(vm, uuid) : 0;
+        if (has_tpm < 0)
+            return vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), NULL);
+        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm);
+        enum MHD_Result result = send_html(conn, MHD_HTTP_OK, html);
+        free(html);
+        return result;
+    }
+
+    /* Browsers require a CORS preflight to send this header cross-origin. */
+    const char *header = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-QSWM-VM-Operation");
+    if (!str_eq(header, "1"))
+        return vm_storage_message(conn, MHD_HTTP_FORBIDDEN, "Missing VM operation header", NULL);
+
+    char *uuid = form_value(body, "uuid");
+    char *name = form_value(body, deleting ? "confirm_name" : "new_name");
+    char *tpm_choice = deleting ? NULL : form_value(body, "tpm");
+    vm_clone_tpm_t tpm = VM_CLONE_TPM_UNSPECIFIED;
+    if (str_eq(tpm_choice, "new"))
+        tpm = VM_CLONE_TPM_NEW;
+    else if (str_eq(tpm_choice, "none"))
+        tpm = VM_CLONE_TPM_NONE;
+
+    enum MHD_Result result;
+    if (!uuid || !name || (deleting && !str_eq(vm, name))) {
+        result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST,
+            deleting ? "Type the VM name exactly as shown to confirm deletion."
+                     : "Enter a name for the new VM.", NULL);
+    } else if (tpm_choice && tpm == VM_CLONE_TPM_UNSPECIFIED) {
+        result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Choose New TPM or No TPM.", NULL);
+    } else {
+        int rc = deleting ? backend->vm_delete(vm, uuid) : backend->vm_clone(vm, uuid, name, tpm);
+        if (rc != 0) {
+            result = vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), "vmStateChanged");
+        } else {
+            dirty_state_forget(name);
+            if (!deleting && vm_is_dirty(vm, VM_SHUTOFF))
+                dirty_state_mark_dirty(name);
+            result = vm_storage_message(conn, MHD_HTTP_OK,
+                deleting ? "VM and its owned disks deleted" : "VM cloned", "vmStateChanged");
+        }
+    }
+    free(uuid);
+    free(name);
+    free(tpm_choice);
+    return result;
+}
+
 static enum MHD_Result handle_vm_start(struct MHD_Connection *conn,
                                        const char *vm_name)
 {
@@ -1419,6 +1488,18 @@ enum MHD_Result route_dispatch(struct MHD_Connection *connection,
 
     if (!seg3) {
         result = send_404(connection);
+        goto cleanup;
+    }
+
+    if (str_eq(seg3, "clone") || str_eq(seg3, "delete")) {
+        int show_form = str_eq(seg4, "form") && !seg5 && str_eq(method, "GET");
+        if (show_form || (!seg4 && is_post)) {
+            request_context_t *ctx = is_post ? *con_cls : NULL;
+            result = handle_vm_storage(connection, vm_name, str_eq(seg3, "delete"),
+                                       show_form, ctx ? ctx->body : NULL);
+        } else {
+            result = send_405(connection);
+        }
         goto cleanup;
     }
 

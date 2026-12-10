@@ -38,7 +38,7 @@ jobs:
           docker run --rm --platform ${{ matrix.platform }} \
             -v "$PWD:/src" -w /src \
             fedora:latest bash -c "
-              dnf install -y gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel systemd-devel rpm-build &&
+              dnf install -y gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel systemd-devel rpm-build &&
               make clean && make -j\$(nproc) &&
               mkdir -p /src/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
               tar czf /src/rpmbuild/SOURCES/qswm-${{ steps.version.outputs.version }}.tar.gz \
@@ -56,7 +56,7 @@ jobs:
             -v "$PWD:/src" -w /src \
             ubuntu:latest bash -c "
               apt-get update &&
-              apt-get install -y gcc make pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev libsystemd-dev dpkg-dev &&
+              apt-get install -y gcc make pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev libxml2-dev libsystemd-dev dpkg-dev &&
               make clean && make -j\$(nproc) &&
               bash packaging/deb/build-deb.sh ${{ steps.version.outputs.version }} ${{ matrix.arch }}
             "
@@ -66,7 +66,7 @@ jobs:
           docker run --rm --platform ${{ matrix.platform }} \
             -v "$PWD:/src" -w /src \
             alpine:latest sh -c "
-              apk add gcc make musl-dev pkgconf libmicrohttpd-dev libvirt-dev jansson-dev linux-headers bash &&
+              apk add gcc make musl-dev pkgconf libmicrohttpd-dev libvirt-dev jansson-dev libxml2-dev linux-headers bash &&
               make clean && make -j\$(nproc) &&
               bash packaging/alpine/build-apk.sh ${{ steps.version.outputs.version }} ${{ matrix.arch }}
             "
@@ -77,7 +77,7 @@ jobs:
           docker run --rm --platform ${{ matrix.platform }} \
             -v "$PWD:/src" -w /src \
             fedora:latest bash -c "
-              dnf install -y gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel systemd-devel &&
+              dnf install -y gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel systemd-devel &&
               make clean && make -j\$(nproc) &&
               bash packaging/build-tarball.sh ${{ steps.version.outputs.version }} ${{ matrix.arch }}
             "

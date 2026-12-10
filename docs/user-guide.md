@@ -71,13 +71,13 @@ These are small packages your system needs in order to build the program.
 **Fedora:**
 
 ```bash
-sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel
+sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel qemu-img systemd-devel
 ```
 
 **Ubuntu / Debian:**
 
 ```bash
-sudo apt-get install build-essential pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev
+sudo apt-get install build-essential pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev libxml2-dev libsystemd-dev qemu-utils
 ```
 
 > 💡 **What does this do?** It installs a few small software libraries that QSWM
@@ -286,6 +286,47 @@ The VM list automatically refreshes every **10 seconds**. This means if you
 shut down a VM from inside the guest (e.g., clicking "Shut Down" in the VM's
 desktop), the status badge will update on its own — no need to manually
 refresh the page.
+
+### Cloning a VM
+
+1. Shut down the source VM and wait for its badge to show **shut off**. If libvirt has a managed save, resume the guest and shut it down normally.
+2. Click **Clone VM** on its row in the VM list.
+3. Enter a new name. A clone name can use letters, digits, underscores, dots, and hyphens. Start it with a letter, digit, or underscore. If the source VM or its snapshot history uses a TPM, choose an option in **TPM for the clone** and submit.
+4. When the new VM appears, select it to see the copied snapshot tree. The clone starts in the shut-off state.
+
+The clone gets a new VM UUID and network MAC addresses. It copies the writable disks, file-based UEFI variables, internal qcow2 snapshots, and external disk chains, including the snapshot names, descriptions, parent relationships, and current snapshot. Shared folders and read-only installation media remain references to their existing host locations.
+
+**New TPM** is selected by default. Libvirt creates a private emulated TPM with fresh keys when the clone starts with a TPM. This uses `swtpm` on the host. **No TPM** removes the device from the clone and its saved configurations. The original TPM state belongs to the source VM. Either choice can require a recovery key for a BitLocker-protected disk that used the original TPM. [Libvirt TPM documentation](https://libvirt.org/formatdomain.html#tpm-device), [Microsoft BitLocker recovery guidance](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)
+
+qswm creates a subdirectory named after the clone beside the source VM's first writable disk. All copied disks and backing files go into that subdirectory, including files originally stored on other mounts. The copy keeps sparse regions and uses filesystem reflinks when available. Both the operation and the resulting clone are independent of the source filesystem type.
+
+### Deleting a VM and its disks
+
+1. Shut down the VM and wait for **shut off**.
+2. Click **Delete VM** on its row.
+3. Type the VM's exact name and submit. This permanently removes its libvirt definition, snapshot metadata, and owned storage.
+
+qswm checks other domains on the same libvirt connection for references to those files, including references through snapshot and backing chains. If another domain uses an owned file, deletion stops before undefining the VM. Backing files that are only referenced as bases and have no ownership record are kept. This protects templates used to build linked VMs. A qswm clone records its private backing copies so those files can be removed with it.
+
+Storage checks are scoped to the configured libvirt connection. Coordinate any changes made through other libvirt clients or directly against the disk images while cloning or deleting.
+
+### VM storage requirements
+
+- Use a local libvirt QEMU connection, such as `qemu:///system` or `qemu:///session`, and persistent VMs with regular local raw or qcow2 files. qswm uses `qemu-img` for qcow2 inspection and backing-file updates.
+- External **disk** snapshots are supported. Cloning stops if a snapshot stores RAM in a separate file. Storage operations also stop on unsupported writable storage such as block devices, network disks, and encrypted qcow2 files.
+- The qswm process needs read access to the disk chain and write access to the directories where it creates or removes files. The cloned disks must also be accessible to libvirt and QEMU.
+- Use the web interface on a trusted network or behind an authenticated proxy. qswm does not provide a login.
+
+The packaged systemd service already allows writes under `/var/lib/libvirt`. For storage on an additional mount, such as `/tank/vms` on ZFS, run `sudo systemctl edit qswm.service` and add the applicable directories. Include any other mount that contains disk files you plan to delete.
+
+```ini
+[Service]
+ReadWritePaths=/tank/vms
+```
+
+Run `sudo systemctl daemon-reload` and restart `qswm.service` if it is running. Directory permissions and SELinux policy still apply. You can use the same override for a custom ext4 or Btrfs path.
+
+If qswm reports that the VM was undefined but a disk could not be removed, the VM will disappear from the list. The error shows the first remaining path, and the service log lists each file that could not be removed. With the packaged service, view those messages using `sudo journalctl -u qswm.service`.
 
 ---
 

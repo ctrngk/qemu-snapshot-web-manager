@@ -1,0 +1,1352 @@
+#include "libvirt_storage.h"
+#include "util.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <jansson.h>
+#include <libvirt/virterror.h>
+#include <libxml/parser.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
+
+extern char **environ;
+
+#define STORAGE_NS "urn:qswm:clone-storage:1"
+#define MAX_BACKING_DEPTH 256
+
+static const char *const snapshot_domain_tags[] = {"domain", "inactiveDomain"};
+static const char *const snapshot_disk_tags[] = {"disks", "revertDisks"};
+
+typedef struct {
+    char *source;
+    char *destination;
+    const char *format;             /* "raw", "qcow2" or NULL for non-disk state */
+    size_t backing;                 /* index, or SIZE_MAX */
+    struct stat stat;
+    bool owned;
+    bool firmware;
+    bool created;
+    bool missing;
+} image_t;
+
+typedef struct {
+    xmlDocPtr xml;
+    bool current;
+} snapshot_t;
+
+typedef struct {
+    virConnectPtr connection;
+    image_t *images;
+    size_t count;
+    size_t capacity;
+    xmlDocPtr domain;
+    snapshot_t *snapshots;
+    int snapshot_count;
+    size_t first_disk;
+    char *directory;
+    json_t *macs;
+    char uuid[VIR_UUID_STRING_BUFLEN];
+    char *error;
+    size_t error_size;
+} storage_t;
+
+static int fail(storage_t *storage, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(storage->error, storage->error_size, format, args);
+    va_end(args);
+    return -1;
+}
+
+static int libvirt_failed(storage_t *storage, const char *action)
+{
+    const virError *error = virGetLastError();
+    return fail(storage, "%s: %s", action, error && error->message
+                ? error->message : "unknown libvirt error");
+}
+
+static xmlNodePtr child(xmlNodePtr parent, const char *name)
+{
+    for (xmlNodePtr node = parent ? parent->children : NULL; node; node = node->next)
+        if (node->type == XML_ELEMENT_NODE && !node->ns &&
+            xmlStrEqual(node->name, BAD_CAST name))
+            return node;
+    return NULL;
+}
+
+static bool is_element(xmlNodePtr node, const char *name)
+{
+    return node && node->type == XML_ELEMENT_NODE && !node->ns &&
+           xmlStrEqual(node->name, BAD_CAST name);
+}
+
+static bool property_is(xmlNodePtr node, const char *key, const char *value)
+{
+    xmlChar *property = node ? xmlGetProp(node, BAD_CAST key) : NULL;
+    bool equal = xmlStrEqual(property, BAD_CAST value);
+    xmlFree(property);
+    return equal;
+}
+
+static xmlDocPtr parse_xml(char *text)
+{
+    if (!text)
+        return NULL;
+
+    xmlDocPtr xml = xmlReadDoc(BAD_CAST text, NULL, NULL, XML_PARSE_NONET);
+    free(text);
+    if (xml && (xml->intSubset || xml->extSubset)) {
+        xmlFreeDoc(xml);
+        return NULL;
+    }
+    return xml;
+}
+
+static bool same_file(const struct stat *first, const struct stat *second)
+{
+    return first->st_dev == second->st_dev && first->st_ino == second->st_ino;
+}
+
+static bool unchanged(const struct stat *first, const struct stat *second)
+{
+#ifdef __APPLE__
+    return same_file(first, second) && first->st_size == second->st_size &&
+           first->st_mtimespec.tv_sec == second->st_mtimespec.tv_sec &&
+           first->st_mtimespec.tv_nsec == second->st_mtimespec.tv_nsec;
+#else
+    return same_file(first, second) && first->st_size == second->st_size &&
+           first->st_mtim.tv_sec == second->st_mtim.tv_sec &&
+           first->st_mtim.tv_nsec == second->st_mtim.tv_nsec;
+#endif
+}
+
+static int wait_command(pid_t pid)
+{
+    int status;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+/* Query a single qcow2 header. Walk local backing files ourselves so each
+ * entry is checked before it is opened or scheduled for copying. */
+static json_t *image_info(const char *path)
+{
+    int output[2];
+    if (pipe(output) < 0)
+        return NULL;
+
+    posix_spawn_file_actions_t actions;
+    pid_t pid;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (!rc) {
+        rc = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&actions, output[0]);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&actions, output[1]);
+        if (!rc) {
+            char *const argv[] = {
+                "qemu-img", "info", "-U", "-f", "qcow2", "--output=json", (char *)path, NULL
+            };
+            rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(output[1]);
+    if (rc) {
+        close(output[0]);
+        return NULL;
+    }
+
+    FILE *stream = fdopen(output[0], "r");
+    json_t *info = stream ? json_loadf(stream, 0, NULL) : NULL;
+    if (stream)
+        fclose(stream);
+    else
+        close(output[0]);
+    if (wait_command(pid) < 0 || !json_is_object(info)) {
+        json_decref(info);
+        return NULL;
+    }
+    return info;
+}
+
+static char *parent_directory(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash == path ? strdup("/") : strndup(path, (size_t)(slash - path));
+}
+
+static const char *image_format(const char *value)
+{
+    if (str_eq(value, "qcow2"))
+        return "qcow2";
+    if (str_eq(value, "raw"))
+        return "raw";
+    return NULL;
+}
+
+static int add_image(storage_t *storage, const char *path, const char *format,
+                     bool owned, bool firmware, bool optional, unsigned depth, size_t *index)
+{
+    if (!path || path[0] != '/' || depth >= MAX_BACKING_DEPTH)
+        return fail(storage, "Storage must use a finite chain of local files");
+
+    struct stat st = {0};
+    int status = lstat(path, &st);
+    bool missing = status < 0 && errno == ENOENT && optional;
+    if (!missing && (status < 0 || !S_ISREG(st.st_mode)))
+        return fail(storage, "Storage must be an accessible regular file: %s", path);
+
+    char *canonical = missing ? strdup(path) : realpath(path, NULL);
+    if (!canonical)
+        return fail(storage, "Cannot resolve storage path: %s", path);
+
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        if (!str_eq(image->source, canonical) &&
+            (missing || image->missing || !same_file(&image->stat, &st)))
+            continue;
+        if (!str_eq(image->source, canonical) || !str_eq(image->format, format) ||
+            image->firmware != firmware || image->missing != missing ||
+            (!missing && !same_file(&image->stat, &st))) {
+            free(canonical);
+            return fail(storage, "Conflicting storage references: %s", path);
+        }
+        free(canonical);
+        image->owned |= owned;
+        *index = i;
+        return 0;
+    }
+
+    if (storage->count == storage->capacity) {
+        size_t capacity = storage->capacity ? storage->capacity * 2 : 16;
+        image_t *images = realloc(storage->images, capacity * sizeof(*images));
+        if (!images) {
+            free(canonical);
+            return fail(storage, "Out of memory while building the VM storage list");
+        }
+        storage->images = images;
+        storage->capacity = capacity;
+    }
+
+    size_t i = storage->count++;
+    storage->images[i] = (image_t){
+        .source = canonical, .format = format, .backing = SIZE_MAX,
+        .stat = st, .owned = owned, .firmware = firmware, .missing = missing
+    };
+    *index = i;
+    if (missing || !str_eq(format, "qcow2"))
+        return 0;
+
+    json_t *info = image_info(canonical);
+    if (!info)
+        return fail(storage, "Cannot read qcow2 metadata for %s. Check qemu-img and file access.", path);
+
+    json_t *specific = json_object_get(json_object_get(info, "format-specific"), "data");
+    const char *backing = json_string_value(json_object_get(info, "backing-filename"));
+    int rc = 0;
+    if (json_object_get(specific, "data-file") || json_is_true(json_object_get(info, "encrypted"))) {
+        rc = fail(storage, "Encrypted qcow2 and separate qcow2 data files are unsupported: %s", path);
+    } else if (backing) {
+        const char *backing_format = image_format(
+            json_string_value(json_object_get(info, "backing-filename-format")));
+        if (!backing_format || (backing[0] != '/' && strchr(backing, ':'))) {
+            rc = fail(storage, "Backing files must be local raw or qcow2 with a declared format: %s", path);
+        } else {
+            char *directory = parent_directory(canonical);
+            char *full_path = backing[0] == '/' ? strdup(backing)
+                            : directory ? str_fmt("%s/%s", directory, backing) : NULL;
+            size_t parent;
+            rc = add_image(storage, full_path, backing_format, false, firmware, false,
+                           depth + 1, &parent);
+            if (rc == 0) {
+                for (size_t p = parent; p != SIZE_MAX; p = storage->images[p].backing) {
+                    if (p == i) {
+                        rc = fail(storage, "Cyclic qcow2 backing chain: %s", path);
+                        break;
+                    }
+                }
+                if (rc == 0)
+                    storage->images[i].backing = parent;
+            }
+            free(full_path);
+            free(directory);
+        }
+    }
+    json_decref(info);
+    return rc;
+}
+
+static int storage_reference(storage_t *storage, xmlNodePtr node, const char *attribute,
+                             const char *format, bool firmware, bool optional, bool rewrite,
+                             size_t *index)
+{
+    xmlChar *path = attribute ? xmlGetProp(node, BAD_CAST attribute) : xmlNodeGetContent(node);
+    int result = add_image(storage, (const char *)path, format, true, firmware, optional, 0, index);
+    if (result == 0 && rewrite) {
+        const char *destination = storage->images[*index].destination;
+        if (attribute) {
+            if (!xmlSetProp(node, BAD_CAST attribute, BAD_CAST destination))
+                result = fail(storage, "Cannot update storage path in VM XML");
+        } else {
+            /* Setting text with xmlNodeSetContent would parse ampersands. */
+            xmlNodePtr old;
+            while ((old = node->children) != NULL) {
+                xmlUnlinkNode(old);
+                xmlFreeNode(old);
+            }
+            xmlNodePtr text = xmlNewText(BAD_CAST destination);
+            if (!text || !xmlAddChild(node, text))
+                result = fail(storage, "Cannot update storage path in VM XML");
+        }
+    }
+    xmlFree(path);
+    return result;
+}
+
+static int disk_reference(storage_t *storage, xmlNodePtr disk, xmlNodePtr format_node,
+                          const char *format_property, bool optional, bool rewrite, size_t *index)
+{
+    xmlNodePtr source = child(disk, "source");
+    xmlChar *type = format_node ? xmlGetProp(format_node, BAD_CAST format_property) : NULL;
+    const char *format = image_format((const char *)type);
+    xmlFree(type);
+
+    if (!property_is(disk, "type", "file") || !source || !format ||
+        child(source, "dataStore") || child(source, "encryption") || child(disk, "encryption"))
+        return fail(storage, "VM disks must be local, unencrypted raw or qcow2 files");
+
+    if (storage_reference(storage, source, "file", format, false, optional, rewrite, index) < 0)
+        return -1;
+
+    /* The file header is what QEMU actually uses. Drop explicit XML chains
+     * on the clone so libvirt rebuilds them from the relocated images. */
+    xmlNodePtr backing = child(disk, "backingStore");
+    size_t base = storage->images[*index].backing;
+    for (xmlNodePtr store = backing; store && child(store, "source");
+         store = child(store, "backingStore")) {
+        xmlChar *file = xmlGetProp(child(store, "source"), BAD_CAST "file");
+        char *resolved = file ? realpath((const char *)file, NULL) : NULL;
+        bool matches = base != SIZE_MAX && str_eq(resolved, storage->images[base].source);
+        xmlFree(file);
+        free(resolved);
+        if (!matches)
+            return fail(storage, "The VM XML backing path differs from the qcow2 file header");
+        base = storage->images[base].backing;
+    }
+    if (rewrite && backing) {
+        xmlUnlinkNode(backing);
+        xmlFreeNode(backing);
+    }
+    return 0;
+}
+
+static int domain_storage(storage_t *storage, xmlNodePtr domain, bool current, bool rewrite)
+{
+    if (!domain)
+        return 0;
+
+    xmlNodePtr os = child(domain, "os");
+    if (child(os, "varstore"))
+        return fail(storage, "This UEFI variable storage format is unsupported");
+    xmlNodePtr nvram = child(os, "nvram");
+    if (nvram) {
+        xmlNodePtr source = child(nvram, "source");
+        if (source && !property_is(nvram, "type", "file"))
+            return fail(storage, "UEFI variables must be stored in a local file");
+        const char *format = property_is(nvram, "format", "qcow2") ? "qcow2" : "raw";
+        size_t index;
+        if (storage_reference(storage, source ? source : nvram, source ? "file" : NULL,
+                              format, true, false, rewrite, &index) < 0)
+            return -1;
+        if (storage->images[index].backing != SIZE_MAX)
+            return fail(storage, "UEFI variable files with backing chains are unsupported");
+    }
+
+    xmlNodePtr devices = child(domain, "devices");
+    for (xmlNodePtr disk = devices ? devices->children : NULL; disk; disk = disk->next) {
+        if (!is_element(disk, "disk") || child(disk, "readonly") ||
+            property_is(disk, "device", "cdrom"))
+            continue;
+        if (!property_is(disk, "device", "disk"))
+            return fail(storage, "This writable disk device is unsupported");
+        if (child(disk, "shareable"))
+            return fail(storage, "VMs with shareable writable disks are unsupported");
+
+        size_t index;
+        if (disk_reference(storage, disk, child(disk, "driver"), "type", false, rewrite, &index) < 0)
+            return -1;
+        if (current && storage->first_disk == SIZE_MAX)
+            storage->first_disk = index;
+    }
+    return 0;
+}
+
+static int snapshot_disks(storage_t *storage, xmlNodePtr disks, bool rewrite)
+{
+    for (xmlNodePtr disk = disks ? disks->children : NULL; disk; disk = disk->next) {
+        if (!is_element(disk, "disk") || !property_is(disk, "snapshot", "external"))
+            continue;
+        size_t index;
+        /* Libvirt can remove an overlay when reverting away from it while
+         * retaining the snapshot and the disk state in its previous chain. */
+        if (disk_reference(storage, disk, child(disk, "driver"), "type", true, rewrite, &index) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int snapshot_storage(storage_t *storage, xmlNodePtr snapshot, bool clone, bool rewrite)
+{
+    xmlNodePtr memory = child(snapshot, "memory");
+    if (property_is(memory, "snapshot", "external")) {
+        if (clone)
+            return fail(storage, "Cloning snapshots with separate RAM save files is unsupported");
+        size_t index;
+        if (storage_reference(storage, memory, "file", NULL, false, true, false, &index) < 0)
+            return -1;
+    }
+
+    for (size_t i = 0; i < sizeof(snapshot_disk_tags) / sizeof(snapshot_disk_tags[0]); i++)
+        if (snapshot_disks(storage, child(snapshot, snapshot_disk_tags[i]), rewrite) < 0)
+            return -1;
+    for (size_t i = 0; i < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); i++) {
+        xmlNodePtr domain = child(snapshot, snapshot_domain_tags[i]);
+        if (domain_storage(storage, domain, false, rewrite) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int check_shut_off(storage_t *storage, virDomainPtr domain)
+{
+    int state;
+    if (virDomainGetState(domain, &state, NULL, 0) < 0)
+        return libvirt_failed(storage, "Cannot read VM state");
+    if (state != VIR_DOMAIN_SHUTOFF)
+        return fail(storage, "Shut down the VM before cloning or deleting it.");
+    return 0;
+}
+
+static int load_snapshots(storage_t *storage, virDomainPtr domain)
+{
+    virDomainSnapshotPtr *snapshots = NULL;
+    int count = virDomainListAllSnapshots(domain, &snapshots, VIR_DOMAIN_SNAPSHOT_LIST_TOPOLOGICAL);
+    if (count < 0)
+        return libvirt_failed(storage, "Cannot list VM snapshots");
+
+    int rc = 0;
+    storage->snapshots = calloc((size_t)count, sizeof(*storage->snapshots));
+    if (count && !storage->snapshots)
+        rc = fail(storage, "Out of memory while reading VM snapshots");
+    else
+        storage->snapshot_count = count;
+
+    for (int i = 0; i < count; i++) {
+        if (rc == 0) {
+            snapshot_t *snapshot = &storage->snapshots[i];
+            int current = virDomainSnapshotIsCurrent(snapshots[i], 0);
+            snapshot->xml = parse_xml(virDomainSnapshotGetXMLDesc(
+                snapshots[i], VIR_DOMAIN_SNAPSHOT_XML_SECURE));
+            if (current < 0 || !snapshot->xml)
+                rc = fail(storage, "Cannot read snapshot %s", virDomainSnapshotGetName(snapshots[i]));
+            else
+                snapshot->current = current == 1;
+        }
+        virDomainSnapshotFree(snapshots[i]);
+    }
+    free(snapshots);
+    return rc;
+}
+
+static int load_domain(storage_t *storage, virDomainPtr domain)
+{
+    storage->domain = parse_xml(virDomainGetXMLDesc(domain, VIR_DOMAIN_XML_INACTIVE |
+                                                           VIR_DOMAIN_XML_SECURE));
+    return storage->domain ? 0 : libvirt_failed(storage, "Cannot read VM XML");
+}
+
+static int load_storage(storage_t *storage, virDomainPtr domain, bool clone)
+{
+    char *uri = virConnectGetURI(storage->connection);
+    bool local = str_eq(uri, "qemu:///system") || str_eq(uri, "qemu:///session");
+    free(uri);
+    if (!local)
+        return fail(storage, "VM storage operations require a local QEMU connection");
+
+    if (virDomainIsPersistent(domain) != 1)
+        return fail(storage, "VM storage operations require a persistent libvirt VM");
+
+    if (check_shut_off(storage, domain) < 0)
+        return -1;
+
+    if (clone && virDomainHasManagedSaveImage(domain, 0) != 0)
+        return fail(storage, "Resume the VM's managed save and shut down the guest before cloning");
+
+    if (load_domain(storage, domain) < 0)
+        return -1;
+
+    xmlNodePtr root = xmlDocGetRootElement(storage->domain);
+    if (domain_storage(storage, root, true, false) < 0)
+        return -1;
+    if (clone && storage->first_disk == SIZE_MAX)
+        return fail(storage, "The VM has no writable file-backed disk");
+    if (load_snapshots(storage, domain) < 0)
+        return -1;
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        xmlNodePtr snapshot = xmlDocGetRootElement(storage->snapshots[i].xml);
+        if (snapshot_storage(storage, snapshot, clone, false) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static void free_storage(storage_t *storage)
+{
+    for (size_t i = 0; i < storage->count; i++) {
+        free(storage->images[i].source);
+        free(storage->images[i].destination);
+    }
+    free(storage->images);
+    for (int i = 0; i < storage->snapshot_count; i++)
+        xmlFreeDoc(storage->snapshots[i].xml);
+    free(storage->snapshots);
+    xmlFreeDoc(storage->domain);
+    free(storage->directory);
+    json_decref(storage->macs);
+}
+
+static bool domain_has_tpm(xmlNodePtr domain)
+{
+    return child(child(domain, "devices"), "tpm") != NULL;
+}
+
+static bool snapshots_have_tpm(const storage_t *storage)
+{
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        xmlNodePtr snapshot = xmlDocGetRootElement(storage->snapshots[i].xml);
+        for (size_t j = 0; j < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); j++)
+            if (domain_has_tpm(child(snapshot, snapshot_domain_tags[j])))
+                return true;
+    }
+    return false;
+}
+
+int lv_storage_has_tpm(virDomainPtr domain, char *error, size_t size)
+{
+    storage_t storage = {.error = error, .error_size = size};
+    int rc = load_domain(&storage, domain);
+    if (rc == 0) {
+        if (domain_has_tpm(xmlDocGetRootElement(storage.domain)))
+            rc = 1;
+        else if (load_snapshots(&storage, domain) < 0)
+            rc = -1;
+        else
+            rc = snapshots_have_tpm(&storage);
+    }
+    free_storage(&storage);
+    return rc;
+}
+
+static int random_bytes(unsigned char *bytes, size_t size)
+{
+    FILE *stream = fopen("/dev/urandom", "rb");
+    if (!stream)
+        return -1;
+    size_t count = fread(bytes, 1, size, stream);
+    fclose(stream);
+    return count == size ? 0 : -1;
+}
+
+static int generate_uuid(char uuid[VIR_UUID_STRING_BUFLEN])
+{
+    unsigned char bytes[VIR_UUID_BUFLEN];
+    if (random_bytes(bytes, sizeof(bytes)) < 0)
+        return -1;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    snprintf(uuid, VIR_UUID_STRING_BUFLEN,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+             bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+             bytes[12], bytes[13], bytes[14], bytes[15]);
+    return 0;
+}
+
+static int clone_identity(storage_t *storage, xmlNodePtr domain, const char *name)
+{
+    if (!domain)
+        return 0;
+
+    xmlNodePtr name_node = child(domain, "name");
+    xmlNodePtr uuid = child(domain, "uuid");
+    if (!name_node || !uuid)
+        return fail(storage, "Snapshot is missing its VM identity");
+
+    xmlNodeSetContent(name_node, BAD_CAST name);
+    xmlNodeSetContent(uuid, BAD_CAST storage->uuid);
+
+    xmlNodePtr genid = child(domain, "genid");
+    if (genid)
+        xmlNodeSetContent(genid, BAD_CAST storage->uuid);
+
+    xmlNodePtr system = child(child(domain, "sysinfo"), "system");
+    for (xmlNodePtr entry = system ? system->children : NULL; entry; entry = entry->next)
+        if (is_element(entry, "entry") && property_is(entry, "name", "uuid"))
+            xmlNodeSetContent(entry, BAD_CAST storage->uuid);
+
+    xmlNodePtr devices = child(domain, "devices");
+    for (xmlNodePtr iface = devices ? devices->children : NULL; iface; iface = iface->next) {
+        if (!is_element(iface, "interface"))
+            continue;
+
+        xmlNodePtr mac = child(iface, "mac");
+        if (!mac)
+            continue;
+        xmlChar *old = xmlGetProp(mac, BAD_CAST "address");
+        if (!old)
+            return fail(storage, "Network interface is missing its MAC address");
+
+        const char *key = (const char *)old;
+        const char *replacement = json_string_value(json_object_get(storage->macs, key));
+        if (!replacement) {
+            unsigned char bytes[5];
+            char address[18];
+            if (random_bytes(bytes, sizeof(bytes)) < 0) {
+                xmlFree(old);
+                return fail(storage, "Cannot generate a MAC address");
+            }
+            snprintf(address, sizeof(address), "02:%02x:%02x:%02x:%02x:%02x",
+                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]);
+            if (json_object_set_new(storage->macs, key, json_string(address)) < 0) {
+                xmlFree(old);
+                return fail(storage, "Cannot record a cloned MAC address");
+            }
+            replacement = json_string_value(json_object_get(storage->macs, key));
+        }
+        xmlFree(old);
+        if (!xmlSetProp(mac, BAD_CAST "address", BAD_CAST replacement))
+            return fail(storage, "Cannot update a cloned MAC address");
+    }
+    return 0;
+}
+
+static xmlNodePtr clone_metadata(xmlNodePtr domain)
+{
+    xmlNodePtr metadata = child(domain, "metadata");
+    for (xmlNodePtr node = metadata ? metadata->children : NULL; node; node = node->next)
+        if (node->type == XML_ELEMENT_NODE && node->ns &&
+            xmlStrEqual(node->ns->href, BAD_CAST STORAGE_NS) &&
+            xmlStrEqual(node->name, BAD_CAST "storage"))
+            return node;
+    return NULL;
+}
+
+/* Backing-only templates may be shared outside libvirt. A clone's marker
+ * identifies the private backing copies it created alongside its first disk. */
+static int mark_clone_backing(storage_t *storage, xmlNodePtr domain)
+{
+    xmlNodePtr marker = clone_metadata(domain);
+    if (marker) {
+        xmlUnlinkNode(marker);
+        xmlFreeNode(marker);
+    }
+
+    xmlNodePtr metadata = child(domain, "metadata");
+    if (!metadata)
+        metadata = xmlNewChild(domain, NULL, BAD_CAST "metadata", NULL);
+    marker = metadata ? xmlNewChild(metadata, NULL, BAD_CAST "storage", NULL) : NULL;
+    xmlNsPtr ns = marker ? xmlNewNs(marker, BAD_CAST STORAGE_NS, BAD_CAST "qswm") : NULL;
+    if (!ns)
+        return fail(storage, "Cannot record private clone storage");
+
+    xmlSetNs(marker, ns);
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        const char *filename = strrchr(image->destination, '/') + 1;
+        if (!image->owned && !xmlNewChild(marker, ns, BAD_CAST "file", BAD_CAST filename))
+            return fail(storage, "Cannot record private clone backing files");
+    }
+    return 0;
+}
+
+static void load_clone_backing(storage_t *storage)
+{
+    if (storage->first_disk == SIZE_MAX)
+        return;
+
+    xmlNodePtr marker = clone_metadata(xmlDocGetRootElement(storage->domain));
+    char *directory = parent_directory(storage->images[storage->first_disk].source);
+    if (!marker || !directory) {
+        free(directory);
+        return;
+    }
+
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        const char *filename = strrchr(image->source, '/');
+        if ((size_t)(filename - image->source) != strlen(directory) ||
+            strncmp(image->source, directory, strlen(directory)) != 0)
+            continue;
+        for (xmlNodePtr node = marker->children; node; node = node->next) {
+            if (node->type != XML_ELEMENT_NODE || node->ns != marker->ns ||
+                !xmlStrEqual(node->name, BAD_CAST "file"))
+                continue;
+            xmlChar *value = xmlNodeGetContent(node);
+            image->owned |= xmlStrEqual(value, BAD_CAST (filename + 1));
+            xmlFree(value);
+        }
+    }
+    free(directory);
+}
+
+static int assign_destinations(storage_t *storage, const char *name)
+{
+    char *parent = parent_directory(storage->images[storage->first_disk].source);
+    storage->directory = parent ? str_fmt("%s/%s", parent, name) : NULL;
+    free(parent);
+    if (!storage->directory)
+        return fail(storage, "Cannot allocate a clone directory path");
+
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        image->destination = str_fmt("%s/%zu.%s", storage->directory, i + 1, image->format);
+        if (!image->destination)
+            return fail(storage, "Cannot allocate clone file paths");
+    }
+    return 0;
+}
+
+static int copy_contents(int from, int to, off_t size)
+{
+#ifdef FICLONE
+    if (ioctl(to, FICLONE, from) == 0)
+        return 0;
+#endif
+
+    unsigned char buffer[65536];
+    const unsigned char zeros[sizeof(buffer)] = {0};
+    for (off_t offset = 0; offset < size;) {
+#ifdef SEEK_DATA
+        off_t data = lseek(from, offset, SEEK_DATA);
+        if (data < 0 && errno == ENXIO)
+            break;
+        if (data > offset) {
+            offset = data;
+            if (offset >= size)
+                break;
+        }
+#endif
+        size_t length = size - offset < (off_t)sizeof(buffer)
+                      ? (size_t)(size - offset) : sizeof(buffer);
+        ssize_t count = pread(from, buffer, length, offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            if (count == 0)
+                errno = EIO;
+            return -1;
+        }
+
+        if (memcmp(buffer, zeros, (size_t)count) != 0) {
+            for (ssize_t written = 0; written < count;) {
+                ssize_t n = pwrite(to, buffer + written, (size_t)(count - written),
+                                   offset + written);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0) {
+                    if (n == 0)
+                        errno = EIO;
+                    return -1;
+                }
+                written += n;
+            }
+        }
+        offset += count;
+    }
+    return ftruncate(to, size);
+}
+
+static int copy_image(storage_t *storage, image_t *image)
+{
+    int from = open(image->source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (from < 0)
+        return fail(storage, "Cannot open %s: %s", image->source, strerror(errno));
+
+    struct stat stat;
+    int rc = 0;
+    if (fstat(from, &stat) < 0 || !unchanged(&stat, &image->stat)) {
+        rc = fail(storage, "Source storage changed while preparing the clone: %s", image->source);
+        goto done;
+    }
+
+    int to = open(image->destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (to < 0) {
+        rc = fail(storage, "Cannot create %s: %s", image->destination, strerror(errno));
+        goto done;
+    }
+    image->created = true;
+    if (copy_contents(from, to, stat.st_size) < 0 ||
+        (geteuid() == 0 && fchown(to, stat.st_uid, stat.st_gid) < 0) ||
+        fchmod(to, stat.st_mode & 0777) < 0 || fsync(to) < 0) {
+        rc = fail(storage, "Cannot copy %s: %s", image->source, strerror(errno));
+    } else if (fstat(from, &stat) < 0 || !unchanged(&stat, &image->stat)) {
+        rc = fail(storage, "Source storage changed during the clone: %s", image->source);
+    }
+    if (close(to) < 0 && rc == 0)
+        rc = fail(storage, "Cannot close %s: %s", image->destination, strerror(errno));
+done:
+    close(from);
+    return rc;
+}
+
+static int relink_backing(storage_t *storage, image_t *image)
+{
+    if (image->backing == SIZE_MAX)
+        return 0;
+
+    image_t *base = &storage->images[image->backing];
+    /* The new backing file is a byte-for-byte copy. Only change the header
+     * reference and leave guest data and internal snapshots intact. */
+    char *const argv[] = {
+        "qemu-img", "rebase", "-u", "-f", "qcow2", "-F", (char *)base->format,
+        "-b", strrchr(base->destination, '/') + 1, image->destination, NULL
+    };
+    pid_t pid;
+    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0 || wait_command(pid) < 0)
+        return fail(storage, "Cannot relink the clone's backing file for %s", image->source);
+
+    int fd = open(image->destination, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return fail(storage, "Cannot reopen the cloned overlay: %s", strerror(errno));
+    int result = fsync(fd);
+    close(fd);
+    if (result < 0)
+        return fail(storage, "Cannot sync the cloned overlay: %s", strerror(errno));
+    return 0;
+}
+
+static unsigned int undefine_flags(xmlNodePtr root)
+{
+    unsigned int flags = VIR_DOMAIN_UNDEFINE_MANAGED_SAVE |
+                         VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA |
+                         VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA;
+    if (child(child(root, "os"), "nvram"))
+        flags |= VIR_DOMAIN_UNDEFINE_KEEP_NVRAM;
+    xmlNodePtr backend = child(child(child(root, "devices"), "tpm"), "backend");
+    if (property_is(backend, "type", "emulator"))
+        flags |= child(backend, "source") ? VIR_DOMAIN_UNDEFINE_KEEP_TPM : VIR_DOMAIN_UNDEFINE_TPM;
+    return flags;
+}
+
+static int name_available(storage_t *storage, const char *name)
+{
+    virDomainPtr existing = virDomainLookupByName(storage->connection, name);
+    if (existing) {
+        virDomainFree(existing);
+        return fail(storage, "A VM named %s already exists", name);
+    }
+    const virError *error = virGetLastError();
+    if (!error || error->code != VIR_ERR_NO_DOMAIN)
+        return libvirt_failed(storage, "Cannot verify the clone name");
+    virResetLastError();
+    return 0;
+}
+
+static bool valid_name(const char *name)
+{
+    if (!name || !*name || strlen(name) > 128 || name[0] == '.' || name[0] == '-')
+        return false;
+    return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
+           strlen(name);
+}
+
+static void remove_node(xmlNodePtr node)
+{
+    if (node) {
+        xmlUnlinkNode(node);
+        xmlFreeNode(node);
+    }
+}
+
+static int rewrite_tpm(storage_t *storage, xmlNodePtr domain, vm_clone_tpm_t mode)
+{
+    xmlNodePtr devices = child(domain, "devices");
+    for (xmlNodePtr node = devices ? devices->children : NULL; node;) {
+        xmlNodePtr tpm = node;
+        node = node->next;
+        if (!is_element(tpm, "tpm"))
+            continue;
+        if (mode == VM_CLONE_TPM_NONE) {
+            remove_node(tpm);
+            continue;
+        }
+        if (mode != VM_CLONE_TPM_NEW)
+            return fail(storage, "Choose New TPM or No TPM before cloning");
+
+        xmlNodePtr backend = child(tpm, "backend");
+        if (property_is(backend, "type", "emulator")) {
+            /* Let libvirt allocate private state using the clone UUID. */
+            remove_node(child(backend, "source"));
+        } else {
+            remove_node(backend);
+            if (property_is(tpm, "model", "spapr-tpm-proxy"))
+                xmlUnsetProp(tpm, BAD_CAST "model");
+            backend = xmlNewChild(tpm, NULL, BAD_CAST "backend", NULL);
+            if (!backend || !xmlNewProp(backend, BAD_CAST "type", BAD_CAST "emulator") ||
+                !xmlNewProp(backend, BAD_CAST "version", BAD_CAST "2.0"))
+                return fail(storage, "Cannot configure a new virtual TPM");
+        }
+    }
+    return 0;
+}
+
+static int rewrite_clone(storage_t *storage, const char *name, vm_clone_tpm_t tpm)
+{
+    xmlNodePtr root = xmlDocGetRootElement(storage->domain);
+    if (domain_storage(storage, root, false, true) < 0 ||
+        clone_identity(storage, root, name) < 0 ||
+        rewrite_tpm(storage, root, tpm) < 0 ||
+        mark_clone_backing(storage, root) < 0)
+        return -1;
+
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        xmlNodePtr snapshot = xmlDocGetRootElement(storage->snapshots[i].xml);
+        if (!child(snapshot, "domain"))
+            return fail(storage, "Snapshot lacks the saved VM configuration needed to clone it");
+        if (snapshot_storage(storage, snapshot, true, true) < 0)
+            return -1;
+        for (size_t j = 0; j < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); j++) {
+            xmlNodePtr domain = child(snapshot, snapshot_domain_tags[j]);
+            if (domain && (clone_identity(storage, domain, name) < 0 ||
+                           rewrite_tpm(storage, domain, tpm) < 0 ||
+                           mark_clone_backing(storage, domain) < 0))
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static int define_snapshots(storage_t *storage, virDomainPtr clone)
+{
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        snapshot_t *snapshot = &storage->snapshots[i];
+        xmlChar *xml = NULL;
+        xmlDocDumpMemory(snapshot->xml, &xml, NULL);
+        unsigned int flags = VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE;
+        if (snapshot->current)
+            flags |= VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
+
+        virDomainSnapshotPtr imported = xml
+            ? virDomainSnapshotCreateXML(clone, (const char *)xml, flags) : NULL;
+        xmlFree(xml);
+        if (!imported)
+            return libvirt_failed(storage, "Cannot import cloned snapshot");
+        virDomainSnapshotFree(imported);
+    }
+    return 0;
+}
+
+int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
+                     char *error, size_t size)
+{
+    storage_t storage = {
+        .connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
+        .error = error, .error_size = size
+    };
+    virDomainPtr clone = NULL;
+    bool directory_created = false;
+    int rc = -1;
+    if (!valid_name(name)) {
+        fail(&storage, "Use 1–128 letters, digits, dots, underscores or hyphens for the clone name");
+        goto done;
+    }
+    if (name_available(&storage, name) < 0 || load_storage(&storage, domain, true) < 0)
+        goto done;
+
+    storage.macs = json_object();
+    if (!storage.macs || generate_uuid(storage.uuid) < 0) {
+        fail(&storage, "Cannot create clone identity");
+        goto done;
+    }
+    if (assign_destinations(&storage, name) < 0 || rewrite_clone(&storage, name, tpm) < 0)
+        goto done;
+    if (mkdir(storage.directory, 0700) < 0) {
+        fail(&storage, "Cannot create %s: %s", storage.directory, strerror(errno));
+        goto done;
+    }
+    directory_created = true;
+
+    for (size_t i = 0; i < storage.count; i++)
+        if (!storage.images[i].missing && copy_image(&storage, &storage.images[i]) < 0)
+            goto done;
+    for (size_t i = 0; i < storage.count; i++)
+        if (relink_backing(&storage, &storage.images[i]) < 0)
+            goto done;
+    if (check_shut_off(&storage, domain) < 0 || name_available(&storage, name) < 0)
+        goto done;
+    for (size_t i = 0; i < storage.count; i++) {
+        struct stat st;
+        image_t *image = &storage.images[i];
+        if (image->missing)
+            continue;
+        if (lstat(image->source, &st) < 0 || !unchanged(&image->stat, &st)) {
+            fail(&storage, "Source storage changed during the clone: %s", image->source);
+            goto done;
+        }
+    }
+    if (chmod(storage.directory, 0711) < 0) {
+        fail(&storage, "Cannot set permissions on %s: %s", storage.directory, strerror(errno));
+        goto done;
+    }
+
+    xmlChar *xml = NULL;
+    xmlDocDumpMemory(storage.domain, &xml, NULL);
+    if (xml)
+        clone = virDomainDefineXMLFlags(storage.connection, (const char *)xml,
+                                        VIR_DOMAIN_DEFINE_VALIDATE);
+    xmlFree(xml);
+    if (!clone) {
+        libvirt_failed(&storage, "Cannot define cloned VM");
+        goto done;
+    }
+    rc = define_snapshots(&storage, clone);
+
+done:
+    if (rc < 0 && directory_created) {
+        if (clone && virDomainUndefineFlags(clone, undefine_flags(
+                          xmlDocGetRootElement(storage.domain))) < 0) {
+            fail(&storage, "Clone failed and could not be undone. Inspect %s in libvirt and %s.",
+                 name, storage.directory);
+        } else {
+            for (size_t i = 0; i < storage.count; i++)
+                if (storage.images[i].created && unlink(storage.images[i].destination) < 0)
+                    log_msg(LOG_ERROR, "Cannot remove partial clone file %s: %s",
+                            storage.images[i].destination, strerror(errno));
+            if (rmdir(storage.directory) < 0)
+                fail(&storage, "Clone failed and cleanup was incomplete. Inspect %s.", storage.directory);
+        }
+    }
+    if (clone)
+        virDomainFree(clone);
+    free_storage(&storage);
+    return rc;
+}
+
+static int check_file_use(storage_t *storage, const struct stat *stat, const char *user)
+{
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        if (image->owned && !image->missing && same_file(&image->stat, stat))
+            return fail(storage, "Cannot delete %s. It is also used by %s.", image->source, user);
+    }
+    return 0;
+}
+
+static int check_reference(storage_t *storage, const char *path, const char *format,
+                           const char *user)
+{
+    if (!path)
+        return 0;
+    if (path[0] != '/')
+        return fail(storage, "Cannot verify the storage path of %s", user);
+
+    struct stat statbuf;
+    if (stat(path, &statbuf) < 0) {
+        if (errno == ENOENT)
+            return 0;
+        return fail(storage, "Cannot verify %s storage at %s: %s", user, path, strerror(errno));
+    }
+    if (!S_ISREG(statbuf.st_mode))
+        return 0;
+    if (check_file_use(storage, &statbuf, user) < 0)
+        return -1;
+    if (str_eq(format, "raw"))
+        return 0;
+    if (!str_eq(format, "qcow2"))
+        return fail(storage, "Cannot verify the disk format of %s at %s", user, path);
+
+    char *canonical = realpath(path, NULL);
+    storage_t chain = {.error = storage->error, .error_size = storage->error_size};
+    size_t index;
+    int rc = add_image(&chain, canonical, "qcow2", false, false, false, 0, &index);
+    for (size_t i = 0; rc == 0 && i < chain.count; i++)
+        rc = check_file_use(storage, &chain.images[i].stat, user);
+    free_storage(&chain);
+    free(canonical);
+    return rc;
+}
+
+static int check_source_use(storage_t *storage, xmlNodePtr source, const char *format,
+                            const char *user)
+{
+    xmlChar *file = xmlGetProp(source, BAD_CAST "file");
+    int rc = 0;
+    if (file) {
+        rc = check_reference(storage, (const char *)file, format, user);
+    } else if (xmlHasProp(source, BAD_CAST "pool")) {
+        xmlChar *pool_name = xmlGetProp(source, BAD_CAST "pool");
+        xmlChar *volume_name = xmlGetProp(source, BAD_CAST "volume");
+        virStoragePoolPtr pool = pool_name
+            ? virStoragePoolLookupByName(storage->connection, (const char *)pool_name) : NULL;
+        virStorageVolPtr volume = pool && volume_name
+            ? virStorageVolLookupByName(pool, (const char *)volume_name) : NULL;
+        char *path = volume ? virStorageVolGetPath(volume) : NULL;
+        rc = path ? check_reference(storage, path, format, user)
+                  : fail(storage, "Cannot resolve the storage volume of %s", user);
+        free(path);
+        if (volume)
+            virStorageVolFree(volume);
+        if (pool)
+            virStoragePoolFree(pool);
+        xmlFree(volume_name);
+        xmlFree(pool_name);
+    }
+    xmlFree(file);
+    return rc;
+}
+
+static int check_disk_use(storage_t *storage, xmlNodePtr disk, const char *user)
+{
+    xmlNodePtr source = child(disk, "source");
+    xmlNodePtr driver = child(disk, "driver");
+    xmlChar *type = driver ? xmlGetProp(driver, BAD_CAST "type") : NULL;
+    const char *format = type ? (const char *)type : NULL;
+    if (!format && property_is(disk, "device", "cdrom"))
+        format = "raw";
+    int rc = source ? check_source_use(storage, source, format, user) : 0;
+    xmlFree(type);
+    for (xmlNodePtr store = child(disk, "backingStore"); rc == 0 && store;
+         store = child(store, "backingStore")) {
+        xmlNodePtr store_source = child(store, "source");
+        xmlNodePtr store_format = child(store, "format");
+        xmlChar *value = store_format ? xmlGetProp(store_format, BAD_CAST "type") : NULL;
+        if (store_source)
+            rc = check_source_use(storage, store_source, (const char *)value, user);
+        xmlFree(value);
+    }
+    return rc;
+}
+
+static int check_domain_use(storage_t *storage, xmlNodePtr domain, const char *user, bool own)
+{
+    xmlNodePtr os = child(domain, "os");
+    xmlNodePtr loader = child(os, "loader");
+    if (loader) {
+        xmlChar *path = xmlNodeGetContent(loader);
+        int rc = path && *path ? check_reference(storage, (const char *)path, "raw", user) : 0;
+        xmlFree(path);
+        if (rc < 0)
+            return -1;
+    }
+    xmlNodePtr nvram = child(os, "nvram");
+    if (nvram && !own) {
+        xmlNodePtr source = child(nvram, "source");
+        xmlChar *path = source ? xmlGetProp(source, BAD_CAST "file") : xmlNodeGetContent(nvram);
+        int rc = check_reference(storage, (const char *)path, "raw", user);
+        xmlFree(path);
+        if (rc < 0)
+            return -1;
+    }
+    xmlNodePtr varstore = child(os, "varstore");
+    if (varstore && !own) {
+        xmlChar *path = xmlGetProp(varstore, BAD_CAST "path");
+        int rc = check_reference(storage, (const char *)path, "raw", user);
+        xmlFree(path);
+        if (rc < 0)
+            return -1;
+    }
+
+    xmlNodePtr devices = child(domain, "devices");
+    for (xmlNodePtr disk = devices ? devices->children : NULL; disk; disk = disk->next) {
+        if (!is_element(disk, "disk"))
+            continue;
+        if (own && property_is(disk, "device", "disk") && !child(disk, "readonly"))
+            continue;
+        if (check_disk_use(storage, disk, user) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int check_snapshot_use(storage_t *storage, xmlNodePtr snapshot, const char *user)
+{
+    xmlNodePtr memory = child(snapshot, "memory");
+    if (property_is(memory, "snapshot", "external")) {
+        xmlChar *path = xmlGetProp(memory, BAD_CAST "file");
+        int rc = check_reference(storage, (const char *)path, "raw", user);
+        xmlFree(path);
+        if (rc < 0)
+            return -1;
+    }
+    for (size_t i = 0; i < sizeof(snapshot_disk_tags) / sizeof(snapshot_disk_tags[0]); i++) {
+        xmlNodePtr disks = child(snapshot, snapshot_disk_tags[i]);
+        for (xmlNodePtr disk = disks ? disks->children : NULL; disk; disk = disk->next)
+            if (is_element(disk, "disk") && check_disk_use(storage, disk, user) < 0)
+                return -1;
+    }
+    for (size_t i = 0; i < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); i++)
+        if (check_domain_use(storage, child(snapshot, snapshot_domain_tags[i]), user, false) < 0)
+            return -1;
+    return 0;
+}
+
+static int check_peer(storage_t *storage, virDomainPtr peer)
+{
+    const char *name = virDomainGetName(peer);
+    int active = virDomainIsActive(peer);
+    int persistent = virDomainIsPersistent(peer);
+    if (active < 0 || persistent < 0)
+        return fail(storage, "Cannot verify VM status for %s", name);
+
+    for (int live = 0; live <= 1; live++) {
+        if ((live && !active) || (!live && !persistent))
+            continue;
+        xmlDocPtr xml = parse_xml(virDomainGetXMLDesc(peer, live ? 0 : VIR_DOMAIN_XML_INACTIVE));
+        if (!xml)
+            return fail(storage, "Cannot verify storage for %s", name);
+        int rc = check_domain_use(storage, xmlDocGetRootElement(xml), name, false);
+        xmlFreeDoc(xml);
+        if (rc < 0)
+            return -1;
+    }
+
+    virDomainSnapshotPtr *snapshots = NULL;
+    int count = virDomainListAllSnapshots(peer, &snapshots, 0);
+    if (count < 0)
+        return fail(storage, "Cannot verify snapshots for %s", name);
+
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        if (rc == 0) {
+            xmlDocPtr xml = parse_xml(virDomainSnapshotGetXMLDesc(snapshots[i], 0));
+            rc = xml ? check_snapshot_use(storage, xmlDocGetRootElement(xml), name)
+                     : fail(storage, "Cannot verify snapshot storage for %s", name);
+            xmlFreeDoc(xml);
+        }
+        virDomainSnapshotFree(snapshots[i]);
+    }
+    free(snapshots);
+    return rc;
+}
+
+static int check_shared_use(storage_t *storage, virDomainPtr domain)
+{
+    const char *readonly = "this VM's read-only or removable devices";
+    if (check_domain_use(storage, xmlDocGetRootElement(storage->domain), readonly, true) < 0)
+        return -1;
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        xmlNodePtr snapshot = xmlDocGetRootElement(storage->snapshots[i].xml);
+        for (size_t j = 0; j < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); j++)
+            if (check_domain_use(storage, child(snapshot, snapshot_domain_tags[j]), readonly, true) < 0)
+                return -1;
+    }
+
+    virDomainPtr *domains = NULL;
+    int count = virConnectListAllDomains(storage->connection, &domains, 0);
+    if (count < 0)
+        return libvirt_failed(storage, "Cannot check for shared VM storage");
+
+    int rc = 0;
+    const char *name = virDomainGetName(domain);
+    for (int i = 0; i < count; i++) {
+        if (rc == 0 && !str_eq(virDomainGetName(domains[i]), name))
+            rc = check_peer(storage, domains[i]);
+        virDomainFree(domains[i]);
+    }
+    free(domains);
+    return rc;
+}
+
+static bool can_remove(image_t *image)
+{
+    struct stat st;
+    if (lstat(image->source, &st) < 0 || !unchanged(&image->stat, &st))
+        return false;
+    char *parent = parent_directory(image->source);
+    bool accessible = parent && access(parent, W_OK | X_OK) == 0;
+    free(parent);
+    return accessible;
+}
+
+int lv_storage_delete(virDomainPtr domain, char *error, size_t size)
+{
+    storage_t storage = {
+        .connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
+        .error = error, .error_size = size
+    };
+    int rc = -1;
+    if (load_storage(&storage, domain, false) < 0)
+        goto done;
+    load_clone_backing(&storage);
+    if (check_shared_use(&storage, domain) < 0)
+        goto done;
+
+    for (size_t i = 0; i < storage.count; i++) {
+        if (storage.images[i].owned && !storage.images[i].missing && !can_remove(&storage.images[i])) {
+            fail(&storage, "Cannot safely remove %s. Check storage permissions and state.",
+                 storage.images[i].source);
+            goto done;
+        }
+    }
+    if (check_shut_off(&storage, domain) < 0)
+        goto done;
+
+    xmlNodePtr root = xmlDocGetRootElement(storage.domain);
+    if (virDomainUndefineFlags(domain, undefine_flags(root)) < 0) {
+        libvirt_failed(&storage, "Cannot undefine VM");
+        goto done;
+    }
+
+    /* A different libvirt client can start a domain between the state
+     * check and undefine. An active domain then becomes transient. */
+    virDomainPtr remaining = virDomainLookupByName(storage.connection, virDomainGetName(domain));
+    if (remaining) {
+        virDomainFree(remaining);
+        fail(&storage, "The VM still exists after undefining it. Its disk files were kept.");
+        goto done;
+    }
+    const virError *last_error = virGetLastError();
+    if (!last_error || last_error->code != VIR_ERR_NO_DOMAIN) {
+        libvirt_failed(&storage, "Cannot confirm that the VM was undefined. Its disk files were kept");
+        goto done;
+    }
+    virResetLastError();
+
+    rc = 0;
+    for (size_t i = 0; i < storage.count; i++) {
+        image_t *image = &storage.images[i];
+        if (!image->owned || image->missing)
+            continue;
+        if (!can_remove(image) || unlink(image->source) < 0) {
+            log_msg(LOG_ERROR, "VM was undefined but its file could not be removed: %s", image->source);
+            if (rc == 0)
+                rc = fail(&storage, "The VM was undefined. Some storage could not be removed, starting with %s.",
+                          image->source);
+        }
+    }
+    if (rc == 0 && clone_metadata(root) && storage.first_disk != SIZE_MAX) {
+        char *directory = parent_directory(storage.images[storage.first_disk].source);
+        if (directory) {
+            rmdir(directory);  /* Only succeed if the clone directory is empty. */
+            free(directory);
+        }
+    }
+done:
+    free_storage(&storage);
+    return rc;
+}

@@ -1,4 +1,5 @@
 #include "libvirt_backend.h"
+#include "libvirt_storage.h"
 #include "util.h"
 #include "snapshot.h"
 
@@ -2712,6 +2713,55 @@ static guest_os_t lv_detect_guest_os(const char *vm_name)
     return os;
 }
 
+static virDomainPtr lv_lookup_storage_domain(const char *name, const char *uuid)
+{
+    virDomainPtr dom = lv_lookup_domain_locked(name);
+    if (!dom) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "VM no longer exists");
+        return NULL;
+    }
+    conn_unlock();
+
+    char actual[VIR_UUID_STRING_BUFLEN];
+    if (virDomainGetUUIDString(dom, actual) < 0 || !str_eq(actual, uuid)) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "VM identity changed. Refresh the VM list.");
+        virDomainFree(dom);
+        return NULL;
+    }
+    return dom;
+}
+
+static int lv_clone_has_tpm(const char *name, const char *uuid)
+{
+    virDomainPtr dom = lv_lookup_storage_domain(name, uuid);
+    if (!dom)
+        return -1;
+    int rc = lv_storage_has_tpm(dom, lv_last_error, sizeof(lv_last_error));
+    virDomainFree(dom);
+    return rc;
+}
+
+static int lv_clone_vm(const char *name, const char *uuid, const char *new_name,
+                       vm_clone_tpm_t tpm)
+{
+    virDomainPtr dom = lv_lookup_storage_domain(name, uuid);
+    if (!dom)
+        return -1;
+    int rc = lv_storage_clone(dom, new_name, tpm, lv_last_error, sizeof(lv_last_error));
+    virDomainFree(dom);
+    return rc;
+}
+
+static int lv_delete_vm(const char *name, const char *uuid)
+{
+    virDomainPtr dom = lv_lookup_storage_domain(name, uuid);
+    if (!dom)
+        return -1;
+    int rc = lv_storage_delete(dom, lv_last_error, sizeof(lv_last_error));
+    virDomainFree(dom);
+    return rc;
+}
+
 static vm_backend_t libvirt_be = {
     .name                = "libvirt",
     .connect             = lv_connect,
@@ -2723,6 +2773,9 @@ static vm_backend_t libvirt_be = {
     .vm_force_stop       = lv_vm_force_stop,
     .vm_pause            = lv_vm_pause,
     .vm_resume           = lv_vm_resume,
+    .vm_clone_has_tpm    = lv_clone_has_tpm,
+    .vm_clone            = lv_clone_vm,
+    .vm_delete           = lv_delete_vm,
     .list_snapshots      = lv_list_snapshots,
     .create_snapshot     = lv_create_snapshot,
     .delete_snapshot     = lv_delete_snapshot,

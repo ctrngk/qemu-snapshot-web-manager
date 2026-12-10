@@ -24,7 +24,7 @@ Browser (HTMX + D3.js)
 
 - **No npm, no Node.js, no JS build toolchain.** The frontend is plain HTML, CSS, and vanilla JS. HTMX and D3.js are loaded from CDN.
 - **Single C binary.** One compilation unit, one artifact. Server-rendered HTML fragments eliminate the need for a separate frontend build.
-- **Minimal dependencies.** Three C libraries (libmicrohttpd, libvirt, jansson), all available via system package managers.
+- **System libraries.** qswm uses libmicrohttpd, libvirt, jansson, libxml2, and libsystemd.
 
 ### Key Libraries
 
@@ -32,6 +32,8 @@ Browser (HTMX + D3.js)
 |---------|---------|---------|
 | [libmicrohttpd](https://www.gnu.org/software/libmicrohttpd/) | 1.0.x | HTTP server (note: 1.0.x API, not the older 0.9.x — different types and constants) |
 | [libvirt](https://libvirt.org/) | any | VM and snapshot management via the libvirt C API |
+| libxml2 | any | Parse and rewrite libvirt domain and snapshot XML for VM storage operations |
+| qemu-img | runtime | Inspect and relink local qcow2 backing chains |
 | libvirt-qemu (same package) | any | Guest agent commands via `virDomainQemuAgentCommand()` |
 | [jansson](https://github.com/akheron/jansson) | any | JSON serialization for snapshot tree data |
 | [HTMX](https://htmx.org/) | 1.9.12 | HTML-over-the-wire frontend interactivity (CDN) |
@@ -63,6 +65,7 @@ qemu-snapshot-web-manager/
 │   ├── routes.h/.c            # API route dispatcher, request/response helpers
 │   ├── vm_backend.h/.c        # Hypervisor abstraction layer (vtable pattern)
 │   ├── libvirt_backend.h/.c   # libvirt implementation of vm_backend_t
+│   ├── libvirt_storage.h/.c   # VM clone and delete with disk and snapshot inventory
 │   ├── utm_backend.h/.c       # UTM implementation (macOS only, Linux stub)
 │   ├── snapshot.h/.c          # Snapshot tree data structure + JSON serialization
 │   ├── html_render.h/.c       # HTML fragment generators for HTMX responses
@@ -86,26 +89,26 @@ qemu-snapshot-web-manager/
 
 ```bash
 sudo dnf install gcc make pkg-config \
-    libmicrohttpd-devel libvirt-devel jansson-devel
+    libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel systemd-devel qemu-img
 ```
 
 ### Ubuntu / Debian
 
 ```bash
 sudo apt install gcc make pkg-config \
-    libmicrohttpd-dev libvirt-dev libjansson-dev
+    libmicrohttpd-dev libvirt-dev libjansson-dev libxml2-dev libsystemd-dev qemu-utils
 ```
 
 ### macOS
 
 ```bash
-brew install libmicrohttpd libvirt jansson pkg-config
+brew install libmicrohttpd libvirt jansson libxml2 qemu pkg-config
 ```
 
 ### Verify
 
 ```bash
-pkg-config --modversion libmicrohttpd libvirt jansson
+pkg-config --modversion libmicrohttpd libvirt jansson libxml-2.0 libsystemd
 ```
 
 All three libraries must be found by `pkg-config` before the build will succeed.
@@ -133,7 +136,7 @@ make install    # Install to /usr/local (requires sudo)
 - Base: `-std=c11 -Wall -Wextra -D_GNU_SOURCE`
 - Release: adds `-O2`
 - Debug: adds `-g -O0 -DDEBUG`
-- Library flags via `pkg-config --cflags` and `pkg-config --libs` for `libmicrohttpd`, `libvirt`, and `jansson`
+- Library flags via `pkg-config` for `libmicrohttpd`, `libvirt`, `jansson`, `libxml-2.0`, and `libsystemd`
 
 **Source file discovery:**
 - `$(wildcard src/*.c)` auto-includes any new `.c` file added to `src/`. No need to edit the Makefile when adding source files.
@@ -494,6 +497,10 @@ All endpoints are under `/api/`. HTML responses are fragments intended for HTMX 
 | `POST` | `/api/vms/{name}/start` | — | HTML success/error | HX-Trigger: `vmStateChanged` |
 | `POST` | `/api/vms/{name}/stop` | — | HTML success/error | HX-Trigger: `vmStateChanged` |
 | `POST` | `/api/vms/{name}/pause` | — | HTML success/error | HX-Trigger: `vmStateChanged` |
+| `GET` | `/api/vms/{name}/clone/form?uuid={uuid}` | — | HTML fragment | Clone confirmation form |
+| `GET` | `/api/vms/{name}/delete/form?uuid={uuid}` | — | HTML fragment | Typed deletion confirmation form |
+| `POST` | `/api/vms/{name}/clone` | URL-encoded `uuid`, `new_name`, `tpm` when applicable | HTML success/error | Shut-off local VM only |
+| `POST` | `/api/vms/{name}/delete` | URL-encoded `uuid`, `confirm_name` | HTML success/error | Shut-off local VM only |
 | `GET` | `/api/vms/{name}/snapshots` | — | JSON (snapshot tree) | Consumed by D3.js in `tree.js` |
 | `GET` | `/api/vms/{name}/snapshots/{snap}` | — | HTML fragment | Snapshot detail panel |
 | `GET` | `/api/vms/{name}/snapshots/{snap}/edit` | — | HTML fragment | Edit snapshot description form |
@@ -520,9 +527,17 @@ All endpoints are under `/api/`. HTML responses are fragments intended for HTMX 
 
 `{name}` is the VM name (URL-decoded). `{snap}` is the snapshot ID (URL-decoded).
 
+Both VM storage POST endpoints require `X-QSWM-VM-Operation: 1`. The backend verifies the submitted UUID against the VM name before touching storage. Clone defines the guest after copying and relinking its files, then imports the snapshot XML parent-first. Delete checks references in the other domains' live and persistent definitions and snapshot metadata before undefining the guest and unlinking its owned files.
+
+If the current VM definition or a saved snapshot definition has a TPM, pass `tpm=new` to allocate fresh emulated TPM state or `tpm=none` to remove the TPM device from the clone and its snapshots. For a VM with no TPM in either place, omit `tpm`.
+
 ---
 
 ## 7. Testing
+
+Run `bash tests/test_vm_storage.sh` after building to exercise external snapshot cloning, shared-storage checks, and deletion after a revert in an isolated libvirt session. The test needs `virtqemud`, `virsh`, `qemu-img`, `qemu-io`, Python 3, ripgrep, and curl. Set `QSWM_TEST_TMP` to a writable directory on the filesystem you want to test.
+
+Run `QSWM_TEST_TPM=1 bash tests/test_vm_storage.sh` to also boot clones with both TPM choices and check that the source TPM state is preserved. This fixture uses libvirt 10.10 or newer and requires `swtpm` and `swtpm_setup`.
 
 ### Overview
 

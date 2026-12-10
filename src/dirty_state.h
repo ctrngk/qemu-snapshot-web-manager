@@ -9,6 +9,7 @@ int dirty_state_init(const char *path);
 void dirty_state_shutdown(void);
 void dirty_state_mark_clean(const char *name);
 void dirty_state_mark_dirty(const char *name);
+void dirty_state_forget(const char *name);
 int dirty_state_is_dirty(const char *name, vm_state_t state);
 
 #endif

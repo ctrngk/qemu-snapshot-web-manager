@@ -29,6 +29,11 @@ Then open your browser to **http://localhost:9091**.
 - A web browser
 - `sudo` access (for installing packages and accessing VMs)
 
+To make another VM from an existing one, shut it down and choose **Clone VM**
+in the VM list. **Delete VM** removes a shut-off VM and its owned disks after
+you type its name. See the [VM storage guide](user-guide.md#cloning-a-vm) if
+your disks live on a custom mount or use external snapshots.
+
 The setup script handles everything else.
 
 ---
@@ -39,17 +44,17 @@ The setup script handles everything else.
 
 **Fedora / RHEL:**
 ```bash
-sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel
+sudo dnf install gcc make pkg-config libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel qemu-img systemd-devel
 ```
 
 **Ubuntu / Debian:**
 ```bash
-sudo apt install gcc make pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev
+sudo apt install gcc make pkg-config libmicrohttpd-dev libvirt-dev libjansson-dev libxml2-dev libsystemd-dev qemu-utils
 ```
 
 **macOS:**
 ```bash
-brew install libmicrohttpd libvirt jansson pkg-config
+brew install libmicrohttpd libvirt jansson libxml2 qemu pkg-config
 ```
 
 Or just run:

@@ -191,13 +191,31 @@
             setTimeout(function() { toast.remove(); }, 4000);
         }
 
+        function finishVmStorageAction(form, event) {
+            if (event.detail.xhr.status !== 200) return;
+            var message = form.querySelector('#vm-storage-result').textContent.trim();
+            if (form.dataset.deleting === '1' && window.currentVm === form.dataset.vm) {
+                sessionStorage.setItem('qswm-vm-storage-message', message);
+                window.location.reload();
+                return;
+            }
+            showToast(message, 'success');
+            form.closest('.modal-overlay').remove();
+        }
+
+        var storageMessage = sessionStorage.getItem('qswm-vm-storage-message');
+        if (storageMessage) {
+            sessionStorage.removeItem('qswm-vm-storage-message');
+            showToast(storageMessage, 'success');
+        }
+
         /* ── HTMX Event Handlers ──────────────────────────────── */
         var _lastVmListHtml = '';
         document.body.addEventListener('htmx:afterSwap', function(evt) {
             /* Re-apply active class to selected VM after VM list refreshes */
             if (evt.detail.target && evt.detail.target.id === 'vm-list') {
                 if (window.currentVm) {
-                    var sel = document.querySelector('.vm-item[data-vm="' + window.currentVm + '"]');
+                    var sel = document.querySelector('.vm-item[data-vm="' + CSS.escape(window.currentVm) + '"]');
                     if (sel) sel.classList.add('active');
                 }
                 /* Re-apply Start button state if a snapshot is selected */
@@ -228,7 +246,7 @@
             document.querySelectorAll('.vm-item').forEach(function(el) {
                 el.classList.remove('active');
             });
-            var selected = document.querySelector('.vm-item[data-vm="' + vmName + '"]');
+            var selected = document.querySelector('.vm-item[data-vm="' + CSS.escape(vmName) + '"]');
             if (selected) selected.classList.add('active');
 
             // Switch to Snapshot tab so the tree is visible

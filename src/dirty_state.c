@@ -267,6 +267,16 @@ void dirty_state_mark_dirty(const char *name)
     dirty_state_set(name, 0);
 }
 
+void dirty_state_forget(const char *name)
+{
+    int index = dirty_state_find(name);
+    if (index < 0)
+        return;
+    dirty_state_count--;
+    dirty_state_table[index] = dirty_state_table[dirty_state_count];
+    dirty_state_save();
+}
+
 int dirty_state_is_dirty(const char *name, vm_state_t state)
 {
     if (state == VM_RUNNING) {

@@ -8,9 +8,9 @@ URL:            https://github.com/ctrngk/qemu-snapshot-web-manager
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc make pkg-config
-BuildRequires:  libmicrohttpd-devel libvirt-devel jansson-devel systemd-devel
+BuildRequires:  libmicrohttpd-devel libvirt-devel jansson-devel libxml2-devel systemd-devel
 
-Requires:       libmicrohttpd libvirt-libs jansson systemd-libs
+Requires:       libmicrohttpd libvirt-libs jansson libxml2 systemd-libs qemu-img
 
 %description
 A lightweight web UI for managing QEMU/KVM virtual machine snapshots with

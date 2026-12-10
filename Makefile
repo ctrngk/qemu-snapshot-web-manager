@@ -2,8 +2,8 @@ CC      ?= gcc
 CFLAGS  := -Wall -Wextra -std=c11 -D_GNU_SOURCE
 LDFLAGS := -lpthread
 
-PKG_CFLAGS := $(shell pkg-config --cflags libmicrohttpd libvirt jansson libsystemd)
-PKG_LIBS   := $(shell pkg-config --libs   libmicrohttpd libvirt jansson libsystemd) -lvirt-qemu
+PKG_CFLAGS := $(shell pkg-config --cflags libmicrohttpd libvirt jansson libxml-2.0 libsystemd)
+PKG_LIBS   := $(shell pkg-config --libs   libmicrohttpd libvirt jansson libxml-2.0 libsystemd) -lvirt-qemu
 
 SRCDIR  := src
 BUILDDIR:= build

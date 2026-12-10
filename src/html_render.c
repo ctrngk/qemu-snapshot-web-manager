@@ -173,7 +173,7 @@ char *render_vm_list(vm_info_t **vms, int count)
         unsigned long mem_mb = vm->memory_kb / 1024;
 
         sb_appendf(&sb,
-            "<div class=\"vm-item\" data-vm=\"%s\" onclick=\"selectVm('%s')\">\n"
+            "<div class=\"vm-item\" data-vm=\"%s\" onclick=\"selectVm(this.dataset.vm)\">\n"
             "    <div class=\"vm-header\">\n"
             "        <div class=\"vm-name\">%s</div>\n"
             "        <span class=\"vm-state %s\">%s</span>\n"
@@ -182,7 +182,7 @@ char *render_vm_list(vm_info_t **vms, int count)
             "        <span class=\"vm-info\">%d vCPU · %lu MB</span>\n"
             "    </div>\n"
             "    <div class=\"vm-actions\" onclick=\"event.stopPropagation()\">\n",
-            esc_name, esc_name, esc_name,
+            esc_name, esc_name,
             state_cls, state_str,
             vm->vcpus, mem_mb);
 
@@ -249,6 +249,23 @@ char *render_vm_list(vm_info_t **vms, int count)
             break;
         }
 
+        vm_backend_t *backend = backend_get();
+        if (vm->state == VM_SHUTOFF && vm->uuid && backend &&
+            (backend->vm_clone || backend->vm_delete)) {
+            char *name = url_encode(vm->name);
+            char *uuid = url_encode(vm->uuid);
+            if (backend->vm_clone)
+                sb_appendf(&sb, "<button class=\"btn btn-xs btn-secondary\""
+                    " hx-get=\"/api/vms/%s/clone/form?uuid=%s\" hx-target=\"#modal-container\">"
+                    "Clone VM</button>\n", name, uuid);
+            if (backend->vm_delete)
+                sb_appendf(&sb, "<button class=\"btn btn-xs btn-danger\""
+                    " hx-get=\"/api/vms/%s/delete/form?uuid=%s\" hx-target=\"#modal-container\">"
+                    "Delete VM</button>\n", name, uuid);
+            free(name);
+            free(uuid);
+        }
+
         sb_appendf(&sb,
             "    </div>\n"
             "</div>\n");
@@ -256,6 +273,62 @@ char *render_vm_list(vm_info_t **vms, int count)
         free(esc_name);
     }
 
+    return sb_finish(&sb);
+}
+
+char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm)
+{
+    char *display_name = html_escape(name);
+    char *escaped_uuid = html_escape(uuid);
+    char *path = url_encode(name);
+    const char *action = deleting ? "Delete VM" : "Clone VM";
+    strbuf_t sb;
+    sb_init(&sb, 2048);
+    sb_appendf(&sb,
+        "<div class=\"modal-overlay\">"
+        "<div class=\"modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"vm-storage-title\">"
+        "<h3 id=\"vm-storage-title\">%s</h3>"
+        "<p><strong>%s</strong></p>"
+        "<form hx-post=\"/api/vms/%s/%s\" hx-target=\"#vm-storage-result\""
+        " hx-headers='{\"X-QSWM-VM-Operation\":\"1\"}'"
+        " hx-disabled-elt=\"find button[type=submit], find button[type=button]\""
+        " data-vm=\"%s\" data-deleting=\"%d\" hx-on::after-request=\"finishVmStorageAction(this, event)\">"
+        "<input type=\"hidden\" name=\"uuid\" value=\"%s\">",
+        action, display_name, path, deleting ? "delete" : "clone",
+        display_name, deleting, escaped_uuid);
+    if (deleting) {
+        sb_appendf(&sb,
+            "<p>This permanently removes the VM, its snapshot history and its owned disks.</p>"
+            "<div class=\"form-group\"><label for=\"vm-storage-name\">Type %s to confirm</label>"
+            "<input id=\"vm-storage-name\" name=\"confirm_name\" required autocomplete=\"off\"></div>",
+            display_name);
+    } else {
+        sb_append(&sb,
+            "<p>The new VM gets its own copies of the disks and snapshot history. Large disks may take a while.</p>"
+            "<div class=\"form-group\"><label for=\"vm-storage-name\">New VM name</label>"
+            "<input id=\"vm-storage-name\" name=\"new_name\" maxlength=\"128\" required autocomplete=\"off\""
+            " pattern=\"[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,127}\"></div>");
+        if (has_tpm)
+            sb_append(&sb,
+                "<div class=\"form-group\"><label for=\"vm-storage-tpm\">TPM for the clone</label>"
+                "<select id=\"vm-storage-tpm\" class=\"form-select\" name=\"tpm\""
+                " aria-describedby=\"vm-storage-tpm-help\">"
+                "<option value=\"new\" selected>New TPM (recommended)</option>"
+                "<option value=\"none\">No TPM</option>"
+                "</select>"
+                "<p id=\"vm-storage-tpm-help\" class=\"form-hint\">A new TPM starts with fresh keys. "
+                "Either choice may require a BitLocker recovery key to boot the clone.</p></div>");
+    }
+    sb_appendf(&sb,
+        "<div id=\"vm-storage-result\" aria-live=\"polite\"></div>"
+        "<div class=\"modal-actions\"><button type=\"button\" class=\"btn btn-secondary\""
+        " onclick=\"this.closest('.modal-overlay').remove()\">Cancel</button>"
+        "<button type=\"submit\" class=\"btn %s\">%s</button>"
+        "<span class=\"htmx-indicator\" role=\"status\">Working…</span></div>"
+        "</form></div></div>", deleting ? "btn-danger" : "btn-primary", action);
+    free(path);
+    free(escaped_uuid);
+    free(display_name);
     return sb_finish(&sb);
 }
 

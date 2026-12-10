@@ -6,12 +6,11 @@ cd "$(dirname "$0")/.."
 echo "=== Building qswm ==="
 
 # Check dependencies
-for pkg in libmicrohttpd libvirt jansson; do
+for pkg in libmicrohttpd libvirt jansson libxml-2.0; do
     if ! pkg-config --exists "$pkg" 2>/dev/null; then
         echo "ERROR: Missing dependency: $pkg"
         echo "Install with:"
-        echo "  Fedora: sudo dnf install ${pkg}-devel"
-        echo "  Ubuntu: sudo apt install lib${pkg}-dev"
+        echo "See docs/developer-guide.md for build dependency packages."
         exit 1
     fi
 done
