@@ -21,10 +21,11 @@ int lv_check_nvram_format(const char *vm_name);
  * Returns 0=enabled, -1=error. Idempotent if already enabled. */
 int lv_enable_shared_memory(const char *vm_name);
 
-/* Edit snapshot description using libvirt REDEFINE.
+/* Edit snapshot display name and description using libvirt REDEFINE.
+ * Passing NULL for a field preserves its value.
  * Returns 0=success, -1=error. */
-int lv_edit_snapshot_description(const char *vm_name, const char *snap_name,
-                                 const char *new_description);
+int lv_edit_snapshot_metadata(const char *vm_name, const char *snap_id,
+                              const char *new_name, const char *new_description);
 
 /* Scan for orphan snapshots in qcow2 files (metadata deleted but data remains).
  * Only works when VM is shut off. Returns count of orphans, fills arrays.

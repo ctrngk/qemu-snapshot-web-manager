@@ -41,7 +41,7 @@ function loadSnapshotTree(vmName, forceRefresh) {
         container.innerHTML = '<p class="placeholder">Loading snapshot tree…</p>';
     }
 
-    fetch('/api/vms/' + vmName + '/snapshots')
+    fetch('/api/vms/' + encodeURIComponent(vmName) + '/snapshots')
         .then(function(r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.text();
@@ -414,7 +414,8 @@ function onNodeClick(event, snap) {
     // Load snapshot detail via HTMX
     if (window.currentVm && snap.data.id) {
         htmx.ajax('GET',
-            '/api/vms/' + window.currentVm + '/snapshots/' + snap.data.id,
+            '/api/vms/' + encodeURIComponent(window.currentVm) + '/snapshots/' +
+                encodeURIComponent(snap.data.id),
             { target: '#snapshot-detail', swap: 'innerHTML' }
         );
     }
@@ -439,27 +440,32 @@ function updateStartButton(isCurrentSnap) {
 
 // ── Tooltip ────────────────────────────────────────────────────────
 function showTooltip(event, d) {
-    var html;
+    tooltip.text('');
     if (d.data.type === 'current-state') {
         var stateColor = d.data.isDirty ? '#f59e0b' : '#22c55e';
         var stateLabel = d.data.isDirty ? 'Unsaved changes' : 'Identical, unchanged';
-        html = '<strong>Current State</strong><br>' +
-            '<span style="color:' + stateColor + '">' + (d.data.description || 'unknown') + '</span><br>' +
-            '<em style="opacity:0.7">' + stateLabel + '</em>';
+        tooltip.append('strong').text('Current State');
+        tooltip.append('br');
+        tooltip.append('span').style('color', stateColor).text(d.data.description || 'unknown');
+        tooltip.append('br');
+        tooltip.append('em').style('opacity', 0.7).text(stateLabel);
     } else {
         var desc = d.data.description || '';
         if (desc.length > 100) desc = desc.substring(0, 100) + '…';
         var dateStr = d.data.date ? new Date(d.data.date).toLocaleString() : '—';
 
-        html =
-            '<strong>' + d.data.name + '</strong><br>' +
-            '<span style="opacity:0.8">' + dateStr + '</span><br>' +
-            'Type: ' + (d.data.type || 'unknown') +
-            (desc ? '<br><em>' + desc + '</em>' : '');
+        tooltip.append('strong').text(d.data.name);
+        tooltip.append('br');
+        tooltip.append('span').style('opacity', 0.8).text(dateStr);
+        tooltip.append('br');
+        tooltip.append('span').text('Type: ' + (d.data.type || 'unknown'));
+        if (desc) {
+            tooltip.append('br');
+            tooltip.append('em').text(desc);
+        }
     }
 
-    tooltip.html(html)
-        .style('left', (event.pageX + 14) + 'px')
+    tooltip.style('left', (event.pageX + 14) + 'px')
         .style('top', (event.pageY - 14) + 'px')
         .transition().duration(150).style('opacity', 1);
 }

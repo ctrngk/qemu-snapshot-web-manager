@@ -6,6 +6,7 @@
 #include <libvirt/libvirt.h>
 #include <libvirt/libvirt-qemu.h>
 #include <libvirt/virterror.h>
+#include <libxml/parser.h>
 #include <jansson.h>
 #include <string.h>
 #include <stdlib.h>
@@ -28,7 +29,7 @@ static _Thread_local char lv_last_error[1024] = "";
 const char *lv_get_last_error(void) { return lv_last_error; }
 
 /* ------------------------------------------------------------------ */
-/*  XML parsing helpers (no libxml2 dependency)                       */
+/*  XML parsing helpers                                               */
 /* ------------------------------------------------------------------ */
 
 /* Extract text content between <tag> and </tag>. Returns malloc'd string. */
@@ -124,20 +125,6 @@ static char *unix_to_iso(const char *unix_str)
     char buf[32];
     strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
     return str_dup(buf);
-}
-
-static char *extract_snapshot_parent_name(const char *xml)
-{
-    if (!xml)
-        return NULL;
-
-    char *parent_xml = extract_xml_content_ext(xml, "parent");
-    if (!parent_xml)
-        return NULL;
-
-    char *parent_name = extract_xml_content(parent_xml, "name");
-    free(parent_xml);
-    return parent_name;
 }
 
 static char *xml_escape_text(const char *src)
@@ -384,6 +371,130 @@ static int lv_vm_resume(const char *vm_name)
 /*  snapshot operations                                               */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+    snapshot_node_t *node;
+    xmlChar *parent_name;
+} snapshot_entry_t;
+
+static xmlNodePtr snapshot_xml_child(xmlNodePtr parent, const char *name)
+{
+    if (!parent)
+        return NULL;
+    for (xmlNodePtr node = xmlFirstElementChild(parent); node;
+         node = xmlNextElementSibling(node)) {
+        if (!node->ns && xmlStrEqual(node->name, BAD_CAST name))
+            return node;
+    }
+    return NULL;
+}
+
+/* Libvirt preserves description text when a snapshot is copied or redefined.
+ * Unmarked descriptions are the plain text used by older snapshots. */
+#define SNAPSHOT_METADATA_PREFIX "qswm:snapshot:v1\n"
+
+static json_t *read_snapshot_metadata(const char *description)
+{
+    if (!str_starts_with(description, SNAPSHOT_METADATA_PREFIX))
+        return NULL;
+
+    json_t *metadata = json_loads(description + sizeof(SNAPSHOT_METADATA_PREFIX) - 1,
+                                  JSON_REJECT_DUPLICATES, NULL);
+    const char *name = json_string_value(json_object_get(metadata, "name"));
+    if (!name || !*name || !json_is_string(json_object_get(metadata, "description"))) {
+        json_decref(metadata);
+        return NULL;
+    }
+    return metadata;
+}
+
+static char *format_snapshot_metadata(const char *name, const char *description)
+{
+    json_t *metadata = json_pack("{s:s, s:s}", "name", name,
+                                 "description", description ? description : "");
+    if (!metadata)
+        return NULL;
+    char *json = json_dumps(metadata, JSON_COMPACT | JSON_ENSURE_ASCII);
+    json_decref(metadata);
+    char *result = json ? str_fmt("%s%s", SNAPSHOT_METADATA_PREFIX, json) : NULL;
+    free(json);
+    return result;
+}
+
+static int snapshot_location_is_external(xmlNodePtr node)
+{
+    xmlChar *location = node ? xmlGetProp(node, BAD_CAST "snapshot") : NULL;
+    int external = xmlStrEqual(location, BAD_CAST "external");
+    xmlFree(location);
+    return external;
+}
+
+static int snapshot_is_external(xmlNodePtr root)
+{
+    if (snapshot_location_is_external(snapshot_xml_child(root, "memory")))
+        return 1;
+    xmlNodePtr disks = snapshot_xml_child(root, "disks");
+    for (xmlNodePtr disk = disks ? xmlFirstElementChild(disks) : NULL; disk;
+         disk = xmlNextElementSibling(disk))
+        if (xmlStrEqual(disk->name, BAD_CAST "disk") && snapshot_location_is_external(disk))
+            return 1;
+    xmlChar *state = xmlNodeGetContent(snapshot_xml_child(root, "state"));
+    int disk_only = xmlStrEqual(state, BAD_CAST "disk-snapshot");
+    xmlFree(state);
+    return disk_only;
+}
+
+static int compare_snapshots(const void *a, const void *b)
+{
+    const snapshot_entry_t *left = a;
+    const snapshot_entry_t *right = b;
+    const char *left_date = left->node->creation_time;
+    const char *right_date = right->node->creation_time;
+    int left_dated = left_date && *left_date;
+    int right_dated = right_date && *right_date;
+    if (left_dated != right_dated)
+        return right_dated - left_dated;
+    if (left_dated) {
+        int order = strcmp(left_date, right_date);
+        if (order)
+            return order;
+    }
+    return strcmp(left->node->id, right->node->id);
+}
+
+static snapshot_node_t *link_snapshots(snapshot_entry_t *entries, int count)
+{
+    qsort(entries, (size_t)count, sizeof(*entries), compare_snapshots);
+
+    for (int i = 0; i < count; i++) {
+        const char *parent = (const char *)entries[i].parent_name;
+        if (!parent)
+            continue;
+        for (int j = 0; j < count; j++) {
+            if (j != i && str_eq(entries[j].node->id, parent)) {
+                snapshot_node_add_child(entries[j].node, entries[i].node);
+                break;
+            }
+        }
+    }
+
+    /* Prefer the oldest true root to any snapshot with an unresolved parent. */
+    snapshot_node_t *root = NULL;
+    for (int i = 0; i < count; i++) {
+        if (entries[i].node->parent)
+            continue;
+        if (!root)
+            root = entries[i].node;
+        if (!entries[i].parent_name) {
+            root = entries[i].node;
+            break;
+        }
+    }
+    for (int i = 0; i < count; i++)
+        if (entries[i].node != root && !entries[i].node->parent)
+            snapshot_node_add_child(root, entries[i].node);
+    return root;
+}
+
 static int lv_list_snapshots(const char *vm_name, snapshot_node_t **tree)
 {
     *tree = NULL;
@@ -412,14 +523,8 @@ static int lv_list_snapshots(const char *vm_name, snapshot_node_t **tree)
         virDomainSnapshotFree(cur);
     }
 
-    /* Temporary arrays for building the tree */
-    snapshot_node_t **nodes = calloc((size_t)n, sizeof(snapshot_node_t *));
-    virDomainSnapshotPtr *snap_ptrs = calloc((size_t)n, sizeof(virDomainSnapshotPtr));
-    char **xml_parent_names = calloc((size_t)n, sizeof(char *));
-    if (!nodes || !snap_ptrs || !xml_parent_names) {
-        free(nodes);
-        free(snap_ptrs);
-        free(xml_parent_names);
+    snapshot_entry_t *entries = calloc((size_t)n, sizeof(*entries));
+    if (!entries) {
         free(current_name);
         for (int i = 0; i < n; i++)
             virDomainSnapshotFree(snaps[i]);
@@ -427,81 +532,56 @@ static int lv_list_snapshots(const char *vm_name, snapshot_node_t **tree)
         virDomainFree(dom);
         return -1;
     }
-    memcpy(snap_ptrs, snaps, (size_t)n * sizeof(virDomainSnapshotPtr));
-
-    /* Phase 1: create a snapshot_node_t for each snapshot */
+    int rc = 0;
     for (int i = 0; i < n; i++) {
-        const char *name = virDomainSnapshotGetName(snap_ptrs[i]);
+        const char *name = virDomainSnapshotGetName(snaps[i]);
+        char *xml = virDomainSnapshotGetXMLDesc(snaps[i], 0);
+        xmlDocPtr doc = xml ? xmlReadDoc(BAD_CAST xml, NULL, NULL, XML_PARSE_NONET) : NULL;
+        xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : NULL;
+        xmlChar *desc = xmlNodeGetContent(snapshot_xml_child(root, "description"));
+        xmlChar *ctime_str = xmlNodeGetContent(snapshot_xml_child(root, "creationTime"));
+        char *iso_time = ctime_str ? unix_to_iso((const char *)ctime_str) : str_dup("");
+        xmlNodePtr parent = snapshot_xml_child(root, "parent");
+        entries[i].parent_name = xmlNodeGetContent(snapshot_xml_child(parent, "name"));
 
-        char *xml = virDomainSnapshotGetXMLDesc(snap_ptrs[i], 0);
-        char *desc = xml ? extract_xml_content(xml, "description") : NULL;
-        char *ctime_str = xml ? extract_xml_content(xml, "creationTime") : NULL;
-        char *iso_time = ctime_str ? unix_to_iso(ctime_str) : str_dup("");
-        xml_parent_names[i] = extract_snapshot_parent_name(xml);
-
-        /* Detect snapshot type from XML */
-        snap_type_t stype = SNAP_INTERNAL;
-        if (xml && (strstr(xml, "snapshot='external'") ||
-                    strstr(xml, "snapshot=\"external\"") ||
-                    strstr(xml, "disk-only"))) {
-            stype = SNAP_EXTERNAL;
+        snap_type_t stype = snapshot_is_external(root) ? SNAP_EXTERNAL : SNAP_INTERNAL;
+        json_t *metadata = read_snapshot_metadata((const char *)desc);
+        const char *description = metadata
+            ? json_string_value(json_object_get(metadata, "description")) : (const char *)desc;
+        entries[i].node = snapshot_node_new(name, description ? description : "",
+                                           iso_time ? iso_time : "", stype,
+                                           current_name && str_eq(name, current_name));
+        if (metadata && entries[i].node) {
+            entries[i].node->display_name = str_dup(json_string_value(json_object_get(metadata, "name")));
+            if (!entries[i].node->display_name)
+                rc = -1;
         }
-
-        int is_cur = (current_name && str_eq(name, current_name)) ? 1 : 0;
-
-        nodes[i] = snapshot_node_new(name,
-                                     desc ? desc : "",
-                                     iso_time ? iso_time : "",
-                                     stype,
-                                     is_cur);
-
-        free(desc);
-        free(ctime_str);
+        json_decref(metadata);
+        xmlFree(desc);
+        xmlFree(ctime_str);
+        xmlFreeDoc(doc);
         free(iso_time);
         free(xml);
+        if (rc < 0 || !entries[i].node || !entries[i].node->id) {
+            rc = -1;
+            break;
+        }
     }
 
-    /* Phase 2: build parent-child relationships */
-    snapshot_node_t *root = NULL;
+    if (rc == 0)
+        *tree = link_snapshots(entries, n);
     for (int i = 0; i < n; i++) {
-        const char *parent_name = xml_parent_names[i];
-        int attached = 0;
-
-        if (parent_name) {
-            for (int j = 0; j < n; j++) {
-                if (j != i && nodes[j] && str_eq(nodes[j]->id, parent_name)) {
-                    snapshot_node_add_child(nodes[j], nodes[i]);
-                    attached = 1;
-                    break;
-                }
-            }
-        }
-
-        if (!attached) {
-            /* No usable parent found — keep the node reachable. */
-            if (!root) {
-                root = nodes[i];
-            } else {
-                /* Multiple roots or unresolved parent: attach to existing root. */
-                snapshot_node_add_child(root, nodes[i]);
-            }
-        }
+        virDomainSnapshotFree(snaps[i]);
+        xmlFree(entries[i].parent_name);
+        if (rc != 0)
+            snapshot_tree_free(entries[i].node);
     }
-
-    /* Clean up libvirt handles */
-    for (int i = 0; i < n; i++)
-        virDomainSnapshotFree(snap_ptrs[i]);
-    for (int i = 0; i < n; i++)
-        free(xml_parent_names[i]);
-    free(xml_parent_names);
-    free(snap_ptrs);
+    free(entries);
     free(snaps);
-    free(nodes);
     free(current_name);
     virDomainFree(dom);
 
-    *tree = root;
-    return 0;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -717,6 +797,13 @@ static int lv_create_snapshot(const char *vm_name, const char *snap_name,
     if (!dom) return -1;
     conn_unlock();
 
+    char uuid[UUID_STRING_SIZE];
+    if (generate_uuid(uuid) < 0) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "Failed to generate a snapshot ID");
+        virDomainFree(dom);
+        return -1;
+    }
+
     char *current_name = NULL;
     virDomainSnapshotPtr cur = virDomainSnapshotCurrent(dom, 0);
     if (cur) {
@@ -726,59 +813,25 @@ static int lv_create_snapshot(const char *vm_name, const char *snap_name,
         virResetLastError();
     }
 
-    char *escaped_name = xml_escape_text(snap_name);
-    char *escaped_desc = xml_escape_text(description ? description : "");
-    char *escaped_parent = NULL;
-    int have_parent = current_name && !str_eq(current_name, snap_name);
-    if (have_parent)
-        escaped_parent = xml_escape_text(current_name);
-
-    if (!escaped_name || !escaped_desc || (have_parent && !escaped_parent)) {
-        free(current_name);
-        free(escaped_name);
-        free(escaped_desc);
-        free(escaped_parent);
-        virDomainFree(dom);
-        snprintf(lv_last_error, sizeof(lv_last_error),
-                 "Failed to allocate snapshot XML");
-        return -1;
-    }
-
-    char *parent_xml = escaped_parent
-        ? str_fmt("<parent><name>%s</name></parent>", escaped_parent)
+    char *metadata = format_snapshot_metadata(snap_name, description);
+    char *escaped_desc = metadata ? xml_escape_text(metadata) : NULL;
+    char *escaped_parent = current_name ? xml_escape_text(current_name) : NULL;
+    char *parent_xml = current_name
+        ? (escaped_parent ? str_fmt("<parent><name>%s</name></parent>", escaped_parent) : NULL)
         : str_dup("");
-    if (!parent_xml) {
-        free(current_name);
-        free(escaped_name);
-        free(escaped_desc);
-        free(escaped_parent);
-        virDomainFree(dom);
-        snprintf(lv_last_error, sizeof(lv_last_error),
-                 "Failed to allocate snapshot XML");
-        return -1;
-    }
-
-    char *xml;
-    if (type == SNAP_EXTERNAL) {
+    char *xml = NULL;
+    if (escaped_desc && parent_xml) {
         xml = str_fmt(
             "<domainsnapshot>"
-            "<name>%s</name>"
+            "<name>qswm-%s</name>"
             "<description>%s</description>"
-            "%s"
-            "<disks><disk name='vda' snapshot='external'/></disks>"
+            "%s%s"
             "</domainsnapshot>",
-            escaped_name, escaped_desc, parent_xml);
-    } else {
-        xml = str_fmt(
-            "<domainsnapshot>"
-            "<name>%s</name>"
-            "<description>%s</description>"
-            "%s"
-            "</domainsnapshot>",
-            escaped_name, escaped_desc, parent_xml);
+            uuid, escaped_desc, parent_xml,
+            type == SNAP_EXTERNAL ? "<disks><disk name='vda' snapshot='external'/></disks>" : "");
     }
     free(current_name);
-    free(escaped_name);
+    free(metadata);
     free(escaped_desc);
     free(escaped_parent);
     free(parent_xml);
@@ -818,10 +871,9 @@ static int lv_create_snapshot(const char *vm_name, const char *snap_name,
     return 0;
 }
 
-/* Edit snapshot description using REDEFINE flag.
- * Gets current XML, replaces <description> content, redefines. */
-int lv_edit_snapshot_description(const char *vm_name, const char *snap_name,
-                                 const char *new_description)
+/* Redefine only the human-readable metadata, keeping the snapshot ID and state. */
+int lv_edit_snapshot_metadata(const char *vm_name, const char *snap_name,
+                              const char *new_name, const char *new_description)
 {
     virDomainPtr dom = lv_lookup_domain_locked(vm_name);
     if (!dom) return -1;
@@ -856,45 +908,35 @@ int lv_edit_snapshot_description(const char *vm_name, const char *snap_name,
         return -1;
     }
 
-    /* Build new XML: replace or insert <description> */
-    char *new_xml = NULL;
-    const char *desc_start = strstr(xml, "<description>");
-    const char *desc_end = strstr(xml, "</description>");
-
-    if (desc_start && desc_end) {
-        /* Replace existing description */
-        size_t prefix_len = (size_t)(desc_start - xml) + strlen("<description>");
-        size_t suffix_start = (size_t)(desc_end - xml);
-        size_t new_len = prefix_len + strlen(new_description) +
-                         strlen(xml) - suffix_start + 1;
-        new_xml = malloc(new_len);
-        if (new_xml) {
-            memcpy(new_xml, xml, prefix_len);
-            memcpy(new_xml + prefix_len, new_description, strlen(new_description));
-            strcpy(new_xml + prefix_len + strlen(new_description),
-                   xml + suffix_start);
-        }
-    } else {
-        /* No <description> tag — insert after <name>...</name> */
-        const char *name_end = strstr(xml, "</name>");
-        if (name_end) {
-            name_end += strlen("</name>");
-            size_t prefix_len = (size_t)(name_end - xml);
-            char desc_tag[2048];
-            snprintf(desc_tag, sizeof(desc_tag),
-                     "<description>%s</description>", new_description);
-            size_t new_len = prefix_len + strlen(desc_tag) +
-                             strlen(xml) - prefix_len + 1;
-            new_xml = malloc(new_len);
-            if (new_xml) {
-                memcpy(new_xml, xml, prefix_len);
-                memcpy(new_xml + prefix_len, desc_tag, strlen(desc_tag));
-                strcpy(new_xml + prefix_len + strlen(desc_tag),
-                       xml + prefix_len);
-            }
+    xmlDocPtr doc = xmlReadDoc(BAD_CAST xml, NULL, NULL, XML_PARSE_NONET);
+    free(xml);
+    xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : NULL;
+    xmlNodePtr desc = snapshot_xml_child(root, "description");
+    xmlChar *old_desc = xmlNodeGetContent(desc);
+    json_t *old_metadata = read_snapshot_metadata((const char *)old_desc);
+    const char *name = old_metadata
+        ? json_string_value(json_object_get(old_metadata, "name")) : snap_name;
+    const char *description = old_metadata
+        ? json_string_value(json_object_get(old_metadata, "description")) : (const char *)old_desc;
+    char *metadata = (old_metadata || new_name)
+        ? format_snapshot_metadata(new_name ? new_name : name,
+                                   new_description ? new_description : description)
+        : str_dup(new_description ? new_description : (description ? description : ""));
+    if (!desc && root)
+        desc = xmlNewChild(root, NULL, BAD_CAST "description", NULL);
+    xmlChar *new_xml = NULL;
+    if (desc && metadata) {
+        xmlNodePtr text = xmlNewText(BAD_CAST metadata);
+        if (text) {
+            xmlNodeSetContent(desc, NULL);
+            xmlAddChild(desc, text);
+            xmlDocDumpMemory(doc, &new_xml, NULL);
         }
     }
-    free(xml);
+    free(metadata);
+    json_decref(old_metadata);
+    xmlFree(old_desc);
+    xmlFreeDoc(doc);
 
     if (!new_xml) {
         snprintf(lv_last_error, sizeof(lv_last_error),
@@ -908,8 +950,8 @@ int lv_edit_snapshot_description(const char *vm_name, const char *snap_name,
         flags |= VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
 
     virDomainSnapshotPtr new_snap =
-        virDomainSnapshotCreateXML(dom, new_xml, flags);
-    free(new_xml);
+        virDomainSnapshotCreateXML(dom, (const char *)new_xml, flags);
+    xmlFree(new_xml);
 
     if (!new_snap) {
         virErrorPtr err = virGetLastError();
@@ -923,7 +965,7 @@ int lv_edit_snapshot_description(const char *vm_name, const char *snap_name,
 
     virDomainSnapshotFree(new_snap);
     virDomainFree(dom);
-    log_msg(LOG_INFO, "libvirt: updated description for snapshot '%s' on '%s'",
+    log_msg(LOG_INFO, "libvirt: updated metadata for snapshot '%s' on '%s'",
             snap_name, vm_name);
     return 0;
 }
@@ -946,15 +988,11 @@ static int lv_delete_snapshot(const char *vm_name, const char *snap_name,
     /* Detect snapshot type from XML to choose correct delete strategy.
      * Internal snapshots: flags=0 → deletes both metadata AND qcow2 data.
      * External snapshots: METADATA_ONLY → data lives in separate overlay files. */
-    int is_external = 0;
     char *xml = virDomainSnapshotGetXMLDesc(snap, 0);
-    if (xml) {
-        if (strstr(xml, "snapshot='external'") ||
-            strstr(xml, "snapshot=\"external\"") ||
-            strstr(xml, "disk-only"))
-            is_external = 1;
-        free(xml);
-    }
+    xmlDocPtr doc = xml ? xmlReadDoc(BAD_CAST xml, NULL, NULL, XML_PARSE_NONET) : NULL;
+    free(xml);
+    int is_external = doc && snapshot_is_external(xmlDocGetRootElement(doc));
+    xmlFreeDoc(doc);
 
     unsigned int flags = is_external
         ? VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY
@@ -2359,86 +2397,37 @@ static int qcow2_snapshot_names(const char *disk_path,
     *names_out = NULL;
     *count_out = 0;
 
-    /* Build command: qemu-img snapshot -l <path> */
-    char cmd[PATH_MAX + 64];
-    snprintf(cmd, sizeof(cmd), "qemu-img snapshot -l '%s' 2>/dev/null", disk_path);
+    json_t *info = lv_qcow2_info(disk_path, 0);
+    if (!info)
+        return -1;
 
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
-
-    /* Parse output lines. Format:
-     * Snapshot list:
-     * ID  TAG  VM_SIZE  DATE  VM_CLOCK  ICOUNT
-     * 1   name-here   0 B  2026-...  ...
-     * Lines with numeric ID in first column have snapshot data. */
-    char **names = NULL;
-    int count = 0, capacity = 0;
-    char line[1024];
-    while (fgets(line, sizeof(line), fp)) {
-        /* Skip header lines — snapshot lines start with digits */
-        const char *p = line;
-        while (*p == ' ') p++;
-        if (*p < '0' || *p > '9') continue;
-
-        /* Skip ID field */
-        while (*p >= '0' && *p <= '9') p++;
-        while (*p == ' ') p++;
-
-        /* TAG field: everything up to the VM_SIZE column.
-         * VM_SIZE is a number followed by B/KiB/MiB/GiB.
-         * We find the LAST occurrence of a size pattern to delimit TAG. */
-        const char *tag_start = p;
-
-        /* Find the size pattern: digits followed by space and unit */
-        const char *size_ptr = NULL;
-        const char *q = tag_start;
-        while (*q) {
-            if (*q >= '0' && *q <= '9') {
-                /* Check if this looks like a size: number followed by
-                 * optional decimal, then space/unit */
-                const char *num_start = q;
-                while (*q >= '0' && *q <= '9') q++;
-                if (*q == '.') { q++; while (*q >= '0' && *q <= '9') q++; }
-                if (*q == ' ') {
-                    const char *after = q + 1;
-                    if (strncmp(after, "B ", 2) == 0 ||
-                        strncmp(after, "KiB ", 4) == 0 ||
-                        strncmp(after, "MiB ", 4) == 0 ||
-                        strncmp(after, "GiB ", 4) == 0) {
-                        size_ptr = num_start;
-                    }
-                }
-            } else {
-                q++;
-            }
-        }
-
-        if (!size_ptr) continue;
-
-        /* TAG = text from tag_start up to size_ptr, trimmed */
-        size_t tag_len = (size_t)(size_ptr - tag_start);
-        while (tag_len > 0 && tag_start[tag_len - 1] == ' ') tag_len--;
-        if (tag_len == 0) continue;
-
-        char *tag = malloc(tag_len + 1);
-        if (!tag) continue;
-        memcpy(tag, tag_start, tag_len);
-        tag[tag_len] = '\0';
-
-        /* Append to array */
-        if (count >= capacity) {
-            capacity = capacity ? capacity * 2 : 16;
-            char **tmp = realloc(names, sizeof(char *) * (size_t)capacity);
-            if (!tmp) { free(tag); continue; }
-            names = tmp;
-        }
-        names[count++] = tag;
+    json_t *snapshots = json_object_get(info, "snapshots");
+    size_t count = json_array_size(snapshots);
+    if (count == 0) {
+        json_decref(info);
+        return 0;
     }
-    pclose(fp);
 
+    char **names = calloc(count, sizeof(*names));
+    if (!names) {
+        json_decref(info);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const char *name = json_string_value(json_object_get(json_array_get(snapshots, i), "name"));
+        names[i] = str_dup(name);
+        if (!names[i]) {
+            while (i > 0)
+                free(names[--i]);
+            free(names);
+            json_decref(info);
+            return -1;
+        }
+    }
+    json_decref(info);
     *names_out = names;
-    *count_out = count;
-    return count;
+    *count_out = (int)count;
+    return (int)count;
 }
 
 /* Helper: get all disk paths (qcow2) from domain XML.
@@ -2523,6 +2512,27 @@ static int get_domain_disk_paths(virDomainPtr dom,
     return count;
 }
 
+static int list_domain_snapshot_names(virDomainPtr dom, char ***names_out)
+{
+    *names_out = NULL;
+    int count = virDomainSnapshotNum(dom, 0);
+    if (count <= 0)
+        return count;
+
+    char **names = calloc((size_t)count, sizeof(*names));
+    if (!names)
+        return -1;
+    int listed = virDomainSnapshotListNames(dom, names, count, 0);
+    if (listed < 0) {
+        for (int i = 0; i < count; i++)
+            free(names[i]);
+        free(names);
+        return -1;
+    }
+    *names_out = names;
+    return listed;
+}
+
 int lv_scan_orphan_snapshots(const char *vm_name,
                               char ***orphan_names_out, int *orphan_count_out)
 {
@@ -2543,16 +2553,10 @@ int lv_scan_orphan_snapshots(const char *vm_name,
 
     /* Get libvirt snapshot names */
     char **lv_names = NULL;
-    int lv_count = 0;
-    virDomainSnapshotPtr *snaps = NULL;
-    int n = virDomainSnapshotNum(dom, 0);
-    if (n > 0) {
-        lv_names = calloc((size_t)n, sizeof(char *));
-        snaps = calloc((size_t)n, sizeof(virDomainSnapshotPtr));
-        if (lv_names && snaps) {
-            virDomainSnapshotListNames(dom, lv_names, n, 0);
-            lv_count = n;
-        }
+    int lv_count = list_domain_snapshot_names(dom, &lv_names);
+    if (lv_count < 0) {
+        virDomainFree(dom);
+        return -1;
     }
 
     /* Get disk paths */
@@ -2605,7 +2609,6 @@ int lv_scan_orphan_snapshots(const char *vm_name,
     /* Cleanup libvirt names */
     for (int i = 0; i < lv_count; i++) free(lv_names[i]);
     free(lv_names);
-    free(snaps);
     virDomainFree(dom);
 
     *orphan_names_out = orphans;
@@ -2629,19 +2632,18 @@ int lv_cleanup_orphan_snapshots(const char *vm_name)
         return -1;
     }
 
-    /* Get disk paths */
+    /* Get libvirt snapshot names */
+    char **lv_names = NULL;
+    int lv_count = list_domain_snapshot_names(dom, &lv_names);
+    if (lv_count < 0) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "Cannot list libvirt snapshots");
+        virDomainFree(dom);
+        return -1;
+    }
+
     char **disk_paths = NULL;
     int disk_count = 0;
     get_domain_disk_paths(dom, &disk_paths, &disk_count);
-
-    /* Get libvirt snapshot names */
-    char **lv_names = NULL;
-    int lv_count = virDomainSnapshotNum(dom, 0);
-    if (lv_count > 0) {
-        lv_names = calloc((size_t)lv_count, sizeof(char *));
-        if (lv_names)
-            virDomainSnapshotListNames(dom, lv_names, lv_count, 0);
-    }
 
     int total_cleaned = 0;
 
@@ -2660,12 +2662,7 @@ int lv_cleanup_orphan_snapshots(const char *vm_name)
                 if (str_eq(qcow2_names[q], lv_names[l])) { found = 1; break; }
             }
             if (!found) {
-                /* Delete orphan from qcow2 */
-                char cmd[PATH_MAX + 256];
-                snprintf(cmd, sizeof(cmd),
-                         "qemu-img snapshot -d '%s' '%s' 2>&1",
-                         qcow2_names[q], disk_paths[d]);
-                int rc = system(cmd);
+                int rc = lv_qcow2_delete_snapshot(disk_paths[d], qcow2_names[q]);
                 if (rc == 0) {
                     log_msg(LOG_INFO, "Cleaned orphan snapshot '%s' from %s",
                             qcow2_names[q], disk_paths[d]);

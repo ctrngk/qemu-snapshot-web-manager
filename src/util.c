@@ -85,12 +85,59 @@ int str_eq(const char *a, const char *b)
     return strcmp(a, b) == 0;
 }
 
+int random_bytes(unsigned char *bytes, size_t size)
+{
+    FILE *stream = fopen("/dev/urandom", "rb");
+    if (!stream)
+        return -1;
+    size_t count = fread(bytes, 1, size, stream);
+    fclose(stream);
+    return count == size ? 0 : -1;
+}
+
+int generate_uuid(char uuid[UUID_STRING_SIZE])
+{
+    unsigned char bytes[16];
+    if (random_bytes(bytes, sizeof(bytes)) < 0)
+        return -1;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    snprintf(uuid, UUID_STRING_SIZE,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+             bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+             bytes[12], bytes[13], bytes[14], bytes[15]);
+    return 0;
+}
+
 static int hex_digit(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+char *url_encode(const char *src)
+{
+    size_t len = strlen(src);
+    char *encoded = malloc(len * 3 + 1);
+    if (!encoded)
+        return NULL;
+
+    char *out = encoded;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            *out++ = ch;
+        } else {
+            snprintf(out, 4, "%%%02X", ch);
+            out += 3;
+        }
+    }
+    *out = '\0';
+    return encoded;
 }
 
 char *url_decode(const char *src)

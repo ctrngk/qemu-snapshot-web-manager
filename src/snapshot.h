@@ -6,7 +6,8 @@
 typedef enum { SNAP_INTERNAL, SNAP_EXTERNAL, SNAP_CURRENT_STATE } snap_type_t;
 
 typedef struct snapshot_node {
-    char *id;                      /* unique snapshot name/id */
+    char *id;                      /* stable backend snapshot identifier */
+    char *display_name;            /* optional, falls back to id */
     char *description;             /* user description */
     char *creation_time;           /* ISO-8601 timestamp string */
     snap_type_t type;              /* internal or external */
@@ -32,6 +33,7 @@ void snapshot_tree_free(snapshot_node_t *root);
 
 /* Find a node by id using DFS. Returns NULL if not found. */
 snapshot_node_t *snapshot_tree_find(snapshot_node_t *root, const char *id);
+const char *snapshot_display_name(const snapshot_node_t *node);
 
 /* Serialize the tree to a JSON string for D3.js consumption.
  * Returns a malloc'd JSON string. Caller must free().
@@ -39,7 +41,7 @@ snapshot_node_t *snapshot_tree_find(snapshot_node_t *root, const char *id);
  * JSON format:
  * {
  *   "id": "snap1",
- *   "name": "snap1",           (same as id, for D3 compatibility)
+ *   "name": "Before update",   (display name, falls back to id)
  *   "description": "...",
  *   "date": "2026-01-01T00:00:00",
  *   "type": "internal",        ("internal" or "external")

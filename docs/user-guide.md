@@ -341,7 +341,7 @@ merge snapshots.
 2. Click the **"+ New Snapshot"** button at the top of the snapshot tree area.
 3. A form will appear. Fill in:
    - **Name** (required): Give it a meaningful name, like
-     `before-system-update` or `clean-install`.
+     `Before system update` or `Clean install`. Names can contain spaces.
    - **Description** (optional): A note to remind yourself what this snapshot is
      for.
    - **Type**: Choose from the dropdown:
@@ -353,6 +353,8 @@ merge snapshots.
 4. Click **Create**.
 
 Your new snapshot will appear in the tree, connected to the previous snapshot.
+qswm gives every new snapshot a unique libvirt identifier, so the display name
+can contain spaces and punctuation. Snapshots can share a display name.
 
 <!-- Screenshot: Create snapshot form with name, description, and type fields -->
 
@@ -362,19 +364,24 @@ Your new snapshot will appear in the tree, connected to the previous snapshot.
 
 ### Editing a Snapshot
 
-After creating a snapshot, you can change its description:
+You can change a snapshot's display name, description, or both.
 
 1. Select the snapshot in the tree.
-2. In the detail panel, click the **✏️ Edit** button.
-3. A text area appears with the current description.
-4. Type your new description and click **💾 Save**, or click **✗ Cancel** to discard changes.
+2. In the detail panel, click **Edit Snapshot**.
+3. Update the **Name** and **Description** fields.
+4. Click **Save**.
 
-> **Note:** Snapshot names cannot be changed — this is a libvirt limitation. Only the description can be edited.
+Renaming updates the label in the tree and leaves the snapshot's identifier,
+saved data, and place in the tree intact. Older snapshots use their existing
+libvirt names as labels until you rename them. If you use `virsh snapshot-list`,
+its **Name** column shows the libvirt identifier.
 
 ### Viewing the Snapshot Tree
 
 The tree in the center panel shows the history of your snapshots and how they
-relate to each other.
+relate to each other. The first snapshot appears at the top, with descendants
+below their parents. Snapshots with the same parent appear oldest first from
+left to right.
 
 - Each **circle** is a snapshot.
 - **Lines** between circles show parent-child relationships (which snapshot came

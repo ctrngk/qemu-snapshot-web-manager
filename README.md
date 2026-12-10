@@ -10,7 +10,7 @@
 
 - **Visual snapshot tree** — interactive D3.js tree visualization, similar to VirtualBox's snapshot view
 - **Internal & external snapshot management** — create, delete, revert, and merge snapshots
-- **Snapshot description editing** — modify snapshot descriptions after creation, toggle tree labels between dates and descriptions
+- **Snapshot name and description editing** — rename snapshots and edit their descriptions in the web UI
 - **Auto-merge for external snapshots** — block commit support to flatten snapshot chains
 - **Orphan snapshot detection** — scans for leftover qcow2 internal snapshots after metadata-only deletes, with one-click cleanup
 - **Smart revert** — detects unsaved VM state changes and offers "Save & Revert" (auto-creates backup snapshot) or "Revert Without Saving"
@@ -239,7 +239,7 @@ Boot → qswm.socket (listening, zero resources)
 | `GET` | `/api/vms/{name}/snapshots` | Snapshot tree (JSON) |
 | `GET` | `/api/vms/{name}/snapshots/{snap}` | Snapshot detail (HTML) |
 | `GET` | `/api/vms/{name}/snapshots/{snap}/edit` | Edit snapshot form (HTML) |
-| `PUT` | `/api/vms/{name}/snapshots/{snap}` | Update snapshot description |
+| `PUT` | `/api/vms/{name}/snapshots/{snap}` | Update snapshot display name or description |
 | `GET` | `/api/vms/{name}/snapshots/{snap}/revert-confirm` | Revert confirmation dialog (HTML) |
 | `GET` | `/api/vms/{name}/snapshots/form` | Create snapshot form (HTML) |
 | `POST` | `/api/vms/{name}/snapshots` | Create snapshot |

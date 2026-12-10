@@ -12,4 +12,7 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
                      char *error, size_t size);
 int lv_storage_delete(virDomainPtr domain, char *error, size_t size);
 
+json_t *lv_qcow2_info(const char *path, int allow_in_use);
+int lv_qcow2_delete_snapshot(const char *path, const char *name);
+
 #endif

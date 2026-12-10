@@ -22,6 +22,12 @@ cleanup() {
     if [[ $result -ne 0 ]]; then
         cat "$scratch/server.log" "$scratch/virtqemud.log" 2>/dev/null || true
     fi
+    if [[ -n ${virtqemud_pid:-} && -S "$scratch/runtime/libvirt/virtqemud-sock" ]]; then
+        local vm
+        while IFS= read -r vm; do
+            [[ -z "$vm" ]] || vir destroy "$vm" >/dev/null 2>&1 || true
+        done < <(vir list --name)
+    fi
     for pid in ${server_pid:-} ${virtqemud_pid:-}; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" || true
@@ -87,6 +93,92 @@ clone_form() {
     curl -fsS "$url/api/vms/$vm/clone/form?uuid=$(vir domuuid "$vm")"
 }
 
+qemu-img create -q -f qcow2 "$images/history.qcow2" 32M
+define_vm history "$images/history.qcow2"
+vir snapshot-create-as history 'expanded-to-200G-&-updates'
+vir snapshot-create-as history 'early-&-updates' 'Legacy description'
+vir snapshot-create-as history late-updates
+curl -fsS "$url/api/vms/history/snapshots" | python3 -c '
+import json, sys
+root = json.load(sys.stdin)
+assert root["id"] == "expanded-to-200G-&-updates", root
+assert [child["id"] for child in root["children"]] == ["early-&-updates"], root
+assert root["children"][0]["children"][0]["id"] == "late-updates", root
+'
+vir snapshot-revert history 'expanded-to-200G-&-updates'
+sleep 1
+vir snapshot-create-as history a-later-branch
+curl -fsS "$url/api/vms/history/snapshots" | python3 -c '
+import json, sys
+root = json.load(sys.stdin)
+assert [child["id"] for child in root["children"]] == ["early-&-updates", "a-later-branch"], root
+'
+legacy_url="$url/api/vms/history/snapshots/early-%26-updates"
+curl -fsS --request PUT --data-urlencode 'name=Early updates & packages' "$legacy_url" >"$scratch/detail"
+rg -Fq 'Early updates &amp; packages' "$scratch/detail"
+rg -Fq 'Legacy description' "$scratch/detail"
+test "$(vir snapshot-current history --name)" = a-later-branch
+
+operation 400 history snapshots name '   '
+spaced_name=' Before + update & review / disk-only '
+operation 200 history snapshots name "$spaced_name" --data-urlencode type=internal
+spaced_id=$(vir snapshot-current history --name)
+[[ "$spaced_id" =~ ^qswm-[0-9a-f-]{36}$ ]]
+test -z "$(curl -fsS "$url/api/vms/history/orphan-check")"
+snapshot_url="$url/api/vms/history/snapshots/$spaced_id"
+curl -fsS "$snapshot_url" >"$scratch/detail"
+rg -Fq 'Before + update &amp; review / disk-only' "$scratch/detail"
+rg -Fq 'badge-internal' "$scratch/detail"
+rg -Fq "snapshots/$spaced_id/edit" "$scratch/detail"
+rg -Fq "snapshots/$spaced_id/revert-confirm" "$scratch/detail"
+curl -fsS "$snapshot_url/edit" >"$scratch/edit"
+rg -Fq "snapshots/$spaced_id" "$scratch/edit"
+rg -Fq "name='name'" "$scratch/edit"
+curl -fsS --request PUT --data-urlencode 'description=Review & update' "$snapshot_url" >"$scratch/detail"
+rg -q 'Review &amp; update' "$scratch/detail"
+rg -Fq 'Before + update &amp; review / disk-only' "$scratch/detail"
+curl -fsS --request PUT --data-urlencode 'name=After the update' "$snapshot_url" >"$scratch/detail"
+rg -Fq 'After the update' "$scratch/detail"
+rg -Fq 'Review &amp; update' "$scratch/detail"
+test "$(vir snapshot-current history --name)" = "$spaced_id"
+curl -fsS "$snapshot_url/revert-confirm" >"$scratch/revert"
+rg -Fq "snapshots/$spaced_id/revert" "$scratch/revert"
+rg -Fq 'After the update' "$scratch/revert"
+curl -fsS --request POST "$snapshot_url/revert" >"$scratch/revert"
+rg -Fq 'After the update' "$scratch/revert"
+curl -fsS --request DELETE "$snapshot_url" >/dev/null
+test "$(vir snapshot-current history --name)" = a-later-branch
+orphan_name=" Test orphan's snapshot "
+qemu-img snapshot -c "$orphan_name" "$images/history.qcow2"
+curl -fsS "$url/api/vms/history/orphan-check" >"$scratch/orphans"
+rg -Fq ' Test orphan&#39;s snapshot ' "$scratch/orphans"
+curl -fsS --request POST "$url/api/vms/history/orphan-cleanup" >"$scratch/cleanup"
+rg -q 'Cleaned 1 orphan snapshot' "$scratch/cleanup"
+test -z "$(curl -fsS "$url/api/vms/history/orphan-check")"
+
+vir start history
+live_name='Live checkpoint with spaces'
+operation 200 history snapshots name "$live_name" --data-urlencode type=internal
+live_id=$(vir snapshot-current history --name)
+[[ "$live_id" =~ ^qswm-[0-9a-f-]{36}$ ]]
+operation 200 history snapshots name "$live_name" --data-urlencode type=external
+external_id=$(vir snapshot-current history --name)
+[[ "$external_id" =~ ^qswm-[0-9a-f-]{36}$ && "$external_id" != "$live_id" ]]
+curl -fsS "$url/api/vms/history/snapshots" | python3 -c '
+import json, sys
+def walk(node):
+    yield node
+    for child in node["children"]:
+        yield from walk(child)
+matches = {n["id"]: n["type"] for n in walk(json.load(sys.stdin)) if n["name"] == sys.argv[1]}
+assert matches == {sys.argv[2]: "internal", sys.argv[3]: "external"}, matches
+' "$live_name" "$live_id" "$external_id"
+vir suspend history
+operation 200 history snapshots name 'Paused checkpoint with spaces' --data-urlencode type=internal
+test "$(vir domstate history)" = paused
+vir destroy history
+vir undefine history --snapshots-metadata
+
 mkdir "$images/base" "$images/overlays"
 base="$images/base/source.qcow2"
 first="$images/overlays/first.qcow2"
@@ -102,10 +194,13 @@ vir snapshot-create-as source first --disk-only --atomic --diskspec "vda,file=$f
 qemu-io -f qcow2 -c 'write -P 0x5a 0 512' "$first"
 vir snapshot-create-as source second --disk-only --atomic --diskspec "vda,file=$second"
 qemu-io -f qcow2 -c 'write -P 0x5c 512 512' "$second"
+curl -fsS --request PUT --data-urlencode 'name=First disk checkpoint' "$url/api/vms/source/snapshots/first" >/dev/null
 
 operation 200 source clone new_name copy
 test "$(vir snapshot-current copy --name)" = second
 test "$(vir snapshot-parent copy second)" = first
+curl -fsS "$url/api/vms/copy/snapshots/first" >"$scratch/detail"
+rg -Fq 'First disk checkpoint' "$scratch/detail"
 define_vm peer "$base"
 operation 409 source delete confirm_name source
 rg -q 'also used by peer' "$scratch/response"

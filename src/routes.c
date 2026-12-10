@@ -519,6 +519,11 @@ static enum MHD_Result handle_snapshot_detail(struct MHD_Connection *conn,
     return ret;
 }
 
+static int snapshot_name_is_blank(const char *name)
+{
+    return !name || name[strspn(name, " \t\r\n")] == '\0';
+}
+
 static enum MHD_Result handle_create_snapshot(struct MHD_Connection *conn,
                                               const char *vm_name,
                                               const char *body)
@@ -536,19 +541,13 @@ static enum MHD_Result handle_create_snapshot(struct MHD_Connection *conn,
     char *description = form_value(body, "description");
     char *type_str = form_value(body, "type");
 
-    if (!name || strlen(name) == 0) {
+    if (snapshot_name_is_blank(name)) {
         free(name); free(description); free(type_str);
         char *html = render_error("Snapshot name is required");
         enum MHD_Result ret = send_html_trigger(conn, MHD_HTTP_BAD_REQUEST,
                                                 html, "vmStateChanged");
         free(html);
         return ret;
-    }
-
-    /* Replace spaces with hyphens — QEMU job IDs break on spaces
-     * when taking internal snapshots of running VMs */
-    for (char *p = name; *p; p++) {
-        if (*p == ' ') *p = '-';
     }
 
     snap_type_t type = SNAP_INTERNAL;
@@ -563,7 +562,7 @@ static enum MHD_Result handle_create_snapshot(struct MHD_Connection *conn,
     if (rc != 0) {
         const char *err = lv_get_last_error();
         char msg[1300];
-        if (strstr(err, "pflash") || strstr(err, "QCOW2 nvram") || strstr(err, "qcow2")) {
+        if (strstr(err, "pflash") || strstr(err, "QCOW2 nvram")) {
             snprintf(msg, sizeof(msg),
                 "Internal snapshot requires QCOW2 NVRAM format. "
                 "Stop the VM and click Convert NVRAM, then start it again."
@@ -578,10 +577,6 @@ static enum MHD_Result handle_create_snapshot(struct MHD_Connection *conn,
                 ">\xf0\x9f\x94\xa7 Convert NVRAM</button>"
                 "</div>",
                 vm_name);
-        } else if (strstr(err, "Invalid job ID")) {
-            snprintf(msg, sizeof(msg),
-                "Failed to create snapshot: QEMU rejected the snapshot name. "
-                "Try a simpler name without special characters.");
         } else {
             snprintf(msg, sizeof(msg), "Failed to create snapshot: %s", err);
         }
@@ -621,20 +616,25 @@ static enum MHD_Result handle_edit_snapshot_form(struct MHD_Connection *conn,
         return ret;
     }
 
-    char *esc_name = html_escape(snap_name);
-    char *esc_vm = html_escape(vm_name);
+    char *esc_name = html_escape(snapshot_display_name(snap));
+    char *vm_path = url_encode(vm_name);
+    char *snap_path = url_encode(snap_name);
     char *esc_desc = html_escape(snap->description ? snap->description : "");
 
-    char html[4096];
-    snprintf(html, sizeof(html),
+    char *html = str_fmt(
         "<div class='edit-snapshot-form'>"
-        "<h3>Edit Description</h3>"
-        "<p class='edit-snap-name'><strong>%s</strong></p>"
+        "<h3>Edit Snapshot</h3>"
         "<form hx-put='/api/vms/%s/snapshots/%s'"
         "      hx-target='#snapshot-detail'"
         "      hx-swap='innerHTML'>"
-        "<textarea name='description' rows='4' "
-        "placeholder='Enter description...'>%s</textarea>"
+        "<div class='form-group'>"
+        "<label class='form-label' for='edit-snapshot-name'>Name</label>"
+        "<input id='edit-snapshot-name' class='form-input' name='name' value='%s' required>"
+        "</div>"
+        "<div class='form-group'>"
+        "<label class='form-label' for='edit-snapshot-description'>Description</label>"
+        "<textarea id='edit-snapshot-description' class='form-input' name='description' rows='4'>%s</textarea>"
+        "</div>"
         "<div class='form-actions'>"
         "<button type='submit' class='btn btn-sm btn-primary'>Save</button>"
         "<button type='button' class='btn btn-sm btn-secondary'"
@@ -644,37 +644,50 @@ static enum MHD_Result handle_edit_snapshot_form(struct MHD_Connection *conn,
         "</div>"
         "</form>"
         "</div>",
-        esc_name, esc_vm, esc_name, esc_desc, esc_vm, esc_name);
+        vm_path, snap_path, esc_name, esc_desc, vm_path, snap_path);
 
     free(esc_name);
-    free(esc_vm);
+    free(vm_path);
+    free(snap_path);
     free(esc_desc);
     snapshot_tree_free(tree);
 
-    return send_html(conn, MHD_HTTP_OK, html);
+    if (!html)
+        return MHD_NO;
+    enum MHD_Result result = send_html(conn, MHD_HTTP_OK, html);
+    free(html);
+    return result;
 }
 
-/* PUT /api/vms/{vm}/snapshots/{snap} — update description */
+/* PUT /api/vms/{vm}/snapshots/{snap} — update display name and description */
 static enum MHD_Result handle_edit_snapshot(struct MHD_Connection *conn,
                                             const char *vm_name,
                                             const char *snap_name,
                                             const char *body)
 {
-    /* Parse description from form body */
+    char *name = form_value(body, "name");
     char *desc = form_value(body, "description");
-    if (!desc) desc = str_dup("");  /* allow clearing description */
-
-    if (lv_edit_snapshot_description(vm_name, snap_name, desc) != 0) {
+    if (name && snapshot_name_is_blank(name)) {
+        free(name);
         free(desc);
+        char *html = render_error("Snapshot name is required");
+        enum MHD_Result ret = send_html(conn, MHD_HTTP_BAD_REQUEST, html);
+        free(html);
+        return ret;
+    }
+    int rc = lv_edit_snapshot_metadata(vm_name, snap_name, name,
+                                       !name && !desc ? "" : desc);
+    free(name);
+    free(desc);
+    if (rc != 0) {
         const char *err = lv_get_last_error();
         char msg[512];
-        snprintf(msg, sizeof(msg), "Failed to update description: %s", err);
+        snprintf(msg, sizeof(msg), "Failed to update snapshot: %s", err);
         char *html = render_error(msg);
         enum MHD_Result ret = send_html(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, html);
         free(html);
         return ret;
     }
-    free(desc);
 
     /* Return success message + updated detail */
     vm_backend_t *be = backend_get();
@@ -701,7 +714,7 @@ static enum MHD_Result handle_edit_snapshot(struct MHD_Connection *conn,
 
     if (detail_html) {
         char *html = str_fmt(
-            "<div class='alert success'>✅ Description updated</div>%s",
+            "<div class='alert success'>✅ Snapshot updated</div>%s",
             detail_html);
         free(detail_html);
         /* Also trigger tree refresh so labels update */
@@ -711,7 +724,7 @@ static enum MHD_Result handle_edit_snapshot(struct MHD_Connection *conn,
         return ret;
     }
 
-    char *html = render_success("Description updated");
+    char *html = render_success("Snapshot updated");
     enum MHD_Result ret = send_html_trigger(conn, MHD_HTTP_OK, html, "vmStateChanged");
     free(html);
     return ret;
@@ -796,8 +809,25 @@ static enum MHD_Result handle_revert_confirm(struct MHD_Connection *conn,
         be->free_vm_list(vms, vcount);
     }
 
-    char *esc_vm   = html_escape(vm_name);
-    char *esc_snap = html_escape(snap_name);
+    snapshot_node_t *tree = NULL;
+    if (be->list_snapshots(vm_name, &tree) != 0) {
+        char *error = render_error("Failed to load snapshots");
+        enum MHD_Result ret = send_html(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, error);
+        free(error);
+        return ret;
+    }
+    snapshot_node_t *snap = snapshot_tree_find(tree, snap_name);
+    if (!snap) {
+        snapshot_tree_free(tree);
+        char *error = render_error("Snapshot not found");
+        enum MHD_Result ret = send_html(conn, MHD_HTTP_NOT_FOUND, error);
+        free(error);
+        return ret;
+    }
+    char *esc_snap = html_escape(snapshot_display_name(snap));
+    snapshot_tree_free(tree);
+    char *vm_path  = url_encode(vm_name);
+    char *snap_path = url_encode(snap_name);
     char html[6144];
 
     if (is_running) {
@@ -815,7 +845,7 @@ static enum MHD_Result handle_revert_confirm(struct MHD_Connection *conn,
             "    </button>\n"
             "  </div>\n"
             "</div>\n",
-            esc_vm, esc_snap);
+            vm_path, snap_path);
     } else if (is_dirty) {
         /* VM is shut off but state has diverged from last snapshot */
         snprintf(html, sizeof(html),
@@ -849,7 +879,7 @@ static enum MHD_Result handle_revert_confirm(struct MHD_Connection *conn,
             "    <span class=\"spinner\"></span> Reverting\xe2\x80\xa6\n"
             "  </div>\n"
             "</div>\n",
-            esc_vm, esc_snap, esc_vm, esc_snap, esc_vm, esc_snap);
+            vm_path, snap_path, vm_path, snap_path, vm_path, snap_path);
     } else {
         /* VM is shut off and clean — simple confirmation */
         snprintf(html, sizeof(html),
@@ -875,10 +905,11 @@ static enum MHD_Result handle_revert_confirm(struct MHD_Connection *conn,
             "    <span class=\"spinner\"></span> Reverting\xe2\x80\xa6\n"
             "  </div>\n"
             "</div>\n",
-            esc_snap, esc_vm, esc_snap, esc_vm, esc_snap);
+            esc_snap, vm_path, snap_path, vm_path, snap_path);
     }
 
-    free(esc_vm);
+    free(vm_path);
+    free(snap_path);
     free(esc_snap);
     return send_html(conn, MHD_HTTP_OK, html);
 }
@@ -953,12 +984,8 @@ static enum MHD_Result handle_revert_snapshot(struct MHD_Connection *conn,
     /* Mark VM as clean — state now matches the snapshot */
     dirty_state_mark_clean(vm_name);
 
-    char msg[256];
-    if (save && str_eq(save, "1"))
-        snprintf(msg, sizeof(msg), "Current state saved. Reverted to '%s'", snap_name);
-    else
-        snprintf(msg, sizeof(msg), "Reverted to '%s'", snap_name);
-    char *success_html = render_success(msg);
+    int saved = save && str_eq(save, "1");
+    char *message = NULL;
 
     /* Also render the snapshot detail so the panel shows useful info */
     snapshot_node_t *tree = NULL;
@@ -966,6 +993,8 @@ static enum MHD_Result handle_revert_snapshot(struct MHD_Connection *conn,
     if (be->list_snapshots(vm_name, &tree) == 0 && tree) {
         snapshot_node_t *snap = snapshot_tree_find(tree, snap_name);
         if (snap) {
+            message = str_fmt("%sReverted to '%s'", saved ? "Current state saved. " : "",
+                              snapshot_display_name(snap));
             /* After revert, re-check VM state (may have auto-resumed) */
             vm_state_t post_state = VM_SHUTOFF;
             vm_info_t **vms2 = NULL;
@@ -983,6 +1012,10 @@ static enum MHD_Result handle_revert_snapshot(struct MHD_Connection *conn,
         }
         snapshot_tree_free(tree);
     }
+
+    char *success_html = render_success(message ? message :
+        (saved ? "Current state saved. Snapshot restored." : "Snapshot restored."));
+    free(message);
 
     /* Combine: success message + snapshot detail */
     size_t total = strlen(success_html) + (detail_html ? strlen(detail_html) : 0) + 1;

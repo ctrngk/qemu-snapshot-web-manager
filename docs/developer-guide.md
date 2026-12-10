@@ -503,8 +503,8 @@ All endpoints are under `/api/`. HTML responses are fragments intended for HTMX 
 | `POST` | `/api/vms/{name}/delete` | URL-encoded `uuid`, `confirm_name` | HTML success/error | Shut-off local VM only |
 | `GET` | `/api/vms/{name}/snapshots` | — | JSON (snapshot tree) | Consumed by D3.js in `tree.js` |
 | `GET` | `/api/vms/{name}/snapshots/{snap}` | — | HTML fragment | Snapshot detail panel |
-| `GET` | `/api/vms/{name}/snapshots/{snap}/edit` | — | HTML fragment | Edit snapshot description form |
-| `PUT` | `/api/vms/{name}/snapshots/{snap}` | URL-encoded: `description` | HTML fragment | Update snapshot description; returns updated detail panel |
+| `GET` | `/api/vms/{name}/snapshots/{snap}/edit` | — | HTML fragment | Edit snapshot name and description form |
+| `PUT` | `/api/vms/{name}/snapshots/{snap}` | URL-encoded `name`, `description`, or both | HTML fragment | Update snapshot display metadata and return the detail panel |
 | `GET` | `/api/vms/{name}/snapshots/{snap}/revert-confirm` | — | HTML fragment | Revert confirmation dialog with dirty-state detection; shows Save & Revert option if VM state has diverged |
 | `GET` | `/api/vms/{name}/snapshots/form` | — | HTML fragment | Create snapshot form modal |
 | `POST` | `/api/vms/{name}/snapshots` | URL-encoded: `name`, `description`, `type` | HTML success/error | HX-Trigger: `vmStateChanged` |
@@ -526,6 +526,13 @@ All endpoints are under `/api/`. HTML responses are fragments intended for HTMX 
 | `POST` | `/api/vms/{name}/shared-folders/automount` | — | HTML success/error | Detect guest OS and install appropriate auto-mount service; HX-Trigger: `sharedFoldersChanged` |
 
 `{name}` is the VM name (URL-decoded). `{snap}` is the snapshot ID (URL-decoded).
+
+Use the tree response's `id` for snapshot URLs and its `name` for display. The
+libvirt backend generates a `qswm-<UUID>` ID for each new snapshot. It stores
+the display name and description together as versioned JSON in libvirt's
+snapshot description field, which carries them through VM cloning and XML
+export. A snapshot with a plain libvirt description uses its ID as its display
+name until you rename it.
 
 Both VM storage POST endpoints require `X-QSWM-VM-Operation: 1`. The backend verifies the submitted UUID against the VM name before touching storage. Clone defines the guest after copying and relinking its files, then imports the snapshot XML parent-first. Delete checks references in the other domains' live and persistent definitions and snapshot metadata before undefining the guest and unlinking its owned files.
 
@@ -1016,7 +1023,7 @@ qcow2 data wasn't cleaned. This happens when:
 - Snapshots are deleted while VM is running (via external tools like `virsh`)
 - The previous code incorrectly used `METADATA_ONLY` for all deletes (fixed)
 
-**Detection:** `lv_scan_orphan_snapshots()` runs `qemu-img snapshot -l` on each disk file
+**Detection:** `lv_scan_orphan_snapshots()` reads snapshot names from `qemu-img info --output=json` on each qcow2 disk file
 and compares with `virDomainSnapshotListNames()`. Names in qcow2 but not in libvirt = orphans.
 
 **Cleanup:** `lv_cleanup_orphan_snapshots()` runs `qemu-img snapshot -d <name> <file>` for each.

@@ -52,6 +52,7 @@ void snapshot_tree_free(snapshot_node_t *root)
         snapshot_tree_free(root->children[i]);
 
     free(root->id);
+    free(root->display_name);
     free(root->description);
     free(root->creation_time);
     free(root->children);
@@ -75,6 +76,13 @@ snapshot_node_t *snapshot_tree_find(snapshot_node_t *root, const char *id)
     return NULL;
 }
 
+const char *snapshot_display_name(const snapshot_node_t *node)
+{
+    if (node->display_name)
+        return node->display_name;
+    return node->id ? node->id : "";
+}
+
 static json_t *node_to_json(snapshot_node_t *node)
 {
     json_t *obj = json_object();
@@ -82,7 +90,7 @@ static json_t *node_to_json(snapshot_node_t *node)
     json_object_set_new(obj, "id",
                         json_string(node->id ? node->id : ""));
     json_object_set_new(obj, "name",
-                        json_string(node->id ? node->id : ""));
+                        json_string(snapshot_display_name(node)));
     json_object_set_new(obj, "description",
                         json_string(node->description ? node->description : ""));
     json_object_set_new(obj, "date",

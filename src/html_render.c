@@ -110,33 +110,6 @@ static char *sb_finish(strbuf_t *sb)
 }
 
 /* ------------------------------------------------------------------ */
-/*  URL-encode helper for path strings                                */
-/* ------------------------------------------------------------------ */
-
-static char *url_encode(const char *s)
-{
-    /* Allocate worst case: every char becomes %XX */
-    size_t len = strlen(s);
-    char *out = malloc(len * 3 + 1);
-    if (!out) return strdup(s);
-
-    char *p = out;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '/' || c == '-' ||
-            c == '_' || c == '.' || c == '~') {
-            *p++ = c;
-        } else {
-            snprintf(p, 4, "%%%02X", c);
-            p += 3;
-        }
-    }
-    *p = '\0';
-    return out;
-}
-
-/* ------------------------------------------------------------------ */
 /*  State to CSS class mapping                                        */
 /* ------------------------------------------------------------------ */
 
@@ -344,8 +317,9 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
 
     int vm_active = (vm_state == VM_RUNNING || vm_state == VM_PAUSED);
 
-    char *esc_vm   = html_escape(vm_name);
-    char *esc_id   = html_escape(snap->id);
+    char *vm_path  = url_encode(vm_name);
+    char *snap_path = url_encode(snap->id);
+    char *esc_name = html_escape(snapshot_display_name(snap));
     char *esc_desc = html_escape(snap->description);
     char *esc_time = html_escape(snap->creation_time);
 
@@ -356,23 +330,23 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
     sb_init(&sb, 4096);
 
     sb_append(&sb, "<div class=\"snapshot-info\">\n");
-    sb_appendf(&sb, "    <h3>%s</h3>\n", esc_id);
+    sb_appendf(&sb, "    <h3>%s</h3>\n", esc_name);
     sb_append(&sb, "    <div class=\"snapshot-meta\">\n");
     sb_appendf(&sb, "        <span class=\"badge %s\">%s</span>\n", badge_cls, badge_text);
     sb_appendf(&sb, "        <span class=\"snap-date\">%s</span>\n", esc_time);
     sb_append(&sb, "    </div>\n");
     sb_appendf(&sb, "    <p class=\"snap-desc\">%s</p>\n", esc_desc);
 
-    /* Edit description button */
+    /* Edit snapshot name and description */
     sb_appendf(&sb,
         "    <button class=\"btn btn-sm btn-secondary edit-desc-btn\"\n"
         "            hx-get=\"/api/vms/%s/snapshots/%s/edit\"\n"
         "            hx-target=\"#snapshot-detail\"\n"
         "            hx-swap=\"innerHTML\"\n"
         "            hx-indicator=\"#snap-action-loading\">\n"
-        "        \xe2\x9c\x8f Edit Description\n"
+        "        \xe2\x9c\x8f Edit Snapshot\n"
         "    </button>\n",
-        esc_vm, esc_id);
+        vm_path, snap_path);
 
     if (snap->is_current) {
         sb_append(&sb,
@@ -390,7 +364,7 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
         "                hx-indicator=\"#snap-action-loading\">\n"
         "            \xe2\x86\xa9 Revert\n"
         "        </button>\n",
-        esc_vm, esc_id);
+        vm_path, snap_path);
 
     /* Delete button — disabled while VM is running/paused */
     if (vm_active) {
@@ -409,7 +383,7 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
             "                hx-confirm=\"Delete snapshot '%s'?\">\n"
             "            \xf0\x9f\x97\x91 Delete\n"
             "        </button>\n",
-            esc_vm, esc_id, esc_id);
+            vm_path, snap_path, esc_name);
     }
 
     /* Merge button (only for external snapshots) */
@@ -430,7 +404,7 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
                 "                hx-confirm=\"Merge snapshot '%s'?\">\n"
                 "            \xe2\x8a\x95 Merge\n"
                 "        </button>\n",
-                esc_vm, esc_id, esc_id);
+                vm_path, snap_path, esc_name);
         }
     }
 
@@ -444,8 +418,9 @@ char *render_snapshot_detail(const char *vm_name, snapshot_node_t *snap,
 
     sb_append(&sb, "</div>\n");
 
-    free(esc_vm);
-    free(esc_id);
+    free(vm_path);
+    free(snap_path);
+    free(esc_name);
     free(esc_desc);
     free(esc_time);
 
@@ -493,14 +468,14 @@ char *render_create_snapshot_form(const char *vm_name, int nvram_is_qcow2)
         "              hx-target=\"#snap-form-error\"\n"
         "              hx-swap=\"innerHTML\"\n"
         "              hx-indicator=\"#snap-creating\"\n"
-        "              hx-on::after-request=\"if(event.detail.successful){"
+        "              hx-on::after-request=\"if(event.detail.xhr.status===200){"
         "document.getElementById('vm-notification').innerHTML=event.detail.xhr.responseText;"
         "this.closest('.modal-overlay').remove();}\">\n",
         esc_vm);
     sb_append(&sb,
         "            <div class=\"form-group\">\n"
         "                <label class=\"form-label\">Name</label>\n"
-        "                <input class=\"form-input\" name=\"name\" placeholder=\"my-snapshot\" required>\n"
+        "                <input class=\"form-input\" name=\"name\" placeholder=\"Before system update\" required>\n"
         "            </div>\n");
     sb_append(&sb,
         "            <div class=\"form-group\">\n"

@@ -140,9 +140,8 @@ static int wait_command(pid_t pid)
     return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
-/* Query a single qcow2 header. Walk local backing files ourselves so each
- * entry is checked before it is opened or scheduled for copying. */
-static json_t *image_info(const char *path)
+/* Query one qcow2 image. Its backing files are inspected separately. */
+json_t *lv_qcow2_info(const char *path, int allow_in_use)
 {
     int output[2];
     if (pipe(output) < 0)
@@ -158,9 +157,12 @@ static json_t *image_info(const char *path)
         if (!rc)
             rc = posix_spawn_file_actions_addclose(&actions, output[1]);
         if (!rc) {
-            char *const argv[] = {
-                "qemu-img", "info", "-U", "-f", "qcow2", "--output=json", (char *)path, NULL
-            };
+            char *argv[8] = {"qemu-img", "info", "-f", "qcow2", "--output=json"};
+            size_t argc = 5;
+            if (allow_in_use)
+                argv[argc++] = "-U";
+            argv[argc++] = (char *)path;
+            argv[argc] = NULL;
             rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
         }
         posix_spawn_file_actions_destroy(&actions);
@@ -182,6 +184,17 @@ static json_t *image_info(const char *path)
         return NULL;
     }
     return info;
+}
+
+int lv_qcow2_delete_snapshot(const char *path, const char *name)
+{
+    char *const argv[] = {
+        "qemu-img", "snapshot", "-d", (char *)name, "--", (char *)path, NULL
+    };
+    pid_t pid;
+    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0)
+        return -1;
+    return wait_command(pid);
 }
 
 static char *parent_directory(const char *path)
@@ -252,7 +265,7 @@ static int add_image(storage_t *storage, const char *path, const char *format,
     if (missing || !str_eq(format, "qcow2"))
         return 0;
 
-    json_t *info = image_info(canonical);
+    json_t *info = lv_qcow2_info(canonical, 1);
     if (!info)
         return fail(storage, "Cannot read qcow2 metadata for %s. Check qemu-img and file access.", path);
 
@@ -560,31 +573,6 @@ int lv_storage_has_tpm(virDomainPtr domain, char *error, size_t size)
     }
     free_storage(&storage);
     return rc;
-}
-
-static int random_bytes(unsigned char *bytes, size_t size)
-{
-    FILE *stream = fopen("/dev/urandom", "rb");
-    if (!stream)
-        return -1;
-    size_t count = fread(bytes, 1, size, stream);
-    fclose(stream);
-    return count == size ? 0 : -1;
-}
-
-static int generate_uuid(char uuid[VIR_UUID_STRING_BUFLEN])
-{
-    unsigned char bytes[VIR_UUID_BUFLEN];
-    if (random_bytes(bytes, sizeof(bytes)) < 0)
-        return -1;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    snprintf(uuid, VIR_UUID_STRING_BUFLEN,
-             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
-             bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-             bytes[12], bytes[13], bytes[14], bytes[15]);
-    return 0;
 }
 
 static int clone_identity(storage_t *storage, xmlNodePtr domain, const char *name)
