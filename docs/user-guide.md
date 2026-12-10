@@ -296,6 +296,10 @@ refresh the page.
 
 The clone gets a new VM UUID and network MAC addresses. It copies the writable disks, file-based UEFI variables, internal qcow2 snapshots, and external disk chains, including the snapshot names, descriptions, parent relationships, and current snapshot. Shared folders and read-only installation media remain references to their existing host locations.
 
+**Clone VM** automatically links each copied snapshot's display name to its
+source. Renaming any linked copy in qswm updates the other copies. Each VM
+keeps its own snapshot descriptions and saved data.
+
 **New TPM** is selected by default. Libvirt creates a private emulated TPM with fresh keys when the clone starts with a TPM. This uses `swtpm` on the host. **No TPM** removes the device from the clone and its saved configurations. The original TPM state belongs to the source VM. Either choice can require a recovery key for a BitLocker-protected disk that used the original TPM. [Libvirt TPM documentation](https://libvirt.org/formatdomain.html#tpm-device), [Microsoft BitLocker recovery guidance](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)
 
 qswm creates a subdirectory named after the clone beside the source VM's first writable disk. All copied disks and backing files go into that subdirectory, including files originally stored on other mounts. The copy keeps sparse regions and uses filesystem reflinks when available. Both the operation and the resulting clone are independent of the source filesystem type.
@@ -372,9 +376,11 @@ You can change a snapshot's display name, description, or both.
 4. Click **Save**.
 
 Renaming updates the label in the tree and leaves the snapshot's identifier,
-saved data, and place in the tree intact. Older snapshots use their existing
-libvirt names as labels until you rename them. If you use `virsh snapshot-list`,
-its **Name** column shows the libvirt identifier.
+saved data, and place in the tree intact. Linked copies get the same display
+name. Older snapshots use their existing libvirt names as labels until you
+rename them. Snapshots copied before qswm added linking can be linked once
+their origin is verified. If you use `virsh snapshot-list`, its **Name**
+column shows the libvirt identifier.
 
 ### Viewing the Snapshot Tree
 

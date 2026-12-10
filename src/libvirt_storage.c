@@ -21,6 +21,7 @@
 extern char **environ;
 
 #define STORAGE_NS "urn:qswm:clone-storage:1"
+#define SNAPSHOT_METADATA_PREFIX "qswm:snapshot:v1\n"
 #define MAX_BACKING_DEPTH 256
 
 static const char *const snapshot_domain_tags[] = {"domain", "inactiveDomain"};
@@ -82,6 +83,56 @@ static xmlNodePtr child(xmlNodePtr parent, const char *name)
             xmlStrEqual(node->name, BAD_CAST name))
             return node;
     return NULL;
+}
+
+/* Unmarked descriptions are the plain text used by older snapshots. */
+json_t *lv_snapshot_labels_read(const char *description)
+{
+    if (!str_starts_with(description, SNAPSHOT_METADATA_PREFIX))
+        return NULL;
+
+    json_t *metadata = json_loads(description + sizeof(SNAPSHOT_METADATA_PREFIX) - 1,
+                                  JSON_REJECT_DUPLICATES, NULL);
+    const char *name = json_string_value(json_object_get(metadata, "name"));
+    if (!name || !*name || !json_is_string(json_object_get(metadata, "description"))) {
+        json_decref(metadata);
+        return NULL;
+    }
+    return metadata;
+}
+
+char *lv_snapshot_labels_format(const char *name, const char *description,
+                               const char *origin)
+{
+    json_t *metadata = json_pack("{s:s, s:s}", "name", name,
+                                 "description", description ? description : "");
+    if (!metadata)
+        return NULL;
+    char *json = NULL;
+    if (!origin || json_object_set_new(metadata, "label_origin", json_string(origin)) == 0)
+        json = json_dumps(metadata, JSON_COMPACT | JSON_ENSURE_ASCII);
+    json_decref(metadata);
+    char *result = json ? str_fmt("%s%s", SNAPSHOT_METADATA_PREFIX, json) : NULL;
+    free(json);
+    return result;
+}
+
+int lv_snapshot_set_description(xmlNodePtr snapshot, const char *description)
+{
+    if (!snapshot || !description)
+        return -1;
+
+    xmlNodePtr node = child(snapshot, "description");
+    if (!node)
+        node = xmlNewChild(snapshot, NULL, BAD_CAST "description", NULL);
+    if (!node)
+        return -1;
+    xmlNodePtr text = xmlNewText(BAD_CAST description);
+    if (!text)
+        return -1;
+    xmlNodeSetContent(node, NULL);
+    xmlAddChild(node, text);
+    return 0;
 }
 
 static bool is_element(xmlNodePtr node, const char *name)
@@ -903,7 +954,30 @@ static int rewrite_tpm(storage_t *storage, xmlNodePtr domain, vm_clone_tpm_t mod
     return 0;
 }
 
-static int rewrite_clone(storage_t *storage, const char *name, vm_clone_tpm_t tpm)
+static int inherit_snapshot_label(xmlNodePtr snapshot, const char *source_uuid)
+{
+    xmlChar *description = xmlNodeGetContent(child(snapshot, "description"));
+    json_t *labels = lv_snapshot_labels_read((const char *)description);
+    const char *origin = json_string_value(json_object_get(labels, "label_origin"));
+    int rc = 0;
+    if (!origin || !*origin) {
+        xmlChar *id = xmlNodeGetContent(child(snapshot, "name"));
+        const char *name = labels ? json_string_value(json_object_get(labels, "name"))
+                                  : (const char *)id;
+        const char *note = labels ? json_string_value(json_object_get(labels, "description"))
+                                  : (const char *)description;
+        char *metadata = name ? lv_snapshot_labels_format(name, note, source_uuid) : NULL;
+        rc = lv_snapshot_set_description(snapshot, metadata);
+        free(metadata);
+        xmlFree(id);
+    }
+    json_decref(labels);
+    xmlFree(description);
+    return rc;
+}
+
+static int rewrite_clone(storage_t *storage, const char *name, vm_clone_tpm_t tpm,
+                         const char *source_uuid)
 {
     xmlNodePtr root = xmlDocGetRootElement(storage->domain);
     if (domain_storage(storage, root, false, true) < 0 ||
@@ -918,6 +992,8 @@ static int rewrite_clone(storage_t *storage, const char *name, vm_clone_tpm_t tp
             return fail(storage, "Snapshot lacks the saved VM configuration needed to clone it");
         if (snapshot_storage(storage, snapshot, true, true) < 0)
             return -1;
+        if (inherit_snapshot_label(snapshot, source_uuid) < 0)
+            return fail(storage, "Cannot link the cloned snapshot display name");
         for (size_t j = 0; j < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); j++) {
             xmlNodePtr domain = child(snapshot, snapshot_domain_tags[j]);
             if (domain && (clone_identity(storage, domain, name) < 0 ||
@@ -971,7 +1047,13 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
         fail(&storage, "Cannot create clone identity");
         goto done;
     }
-    if (assign_destinations(&storage, name) < 0 || rewrite_clone(&storage, name, tpm) < 0)
+    char source_uuid[VIR_UUID_STRING_BUFLEN];
+    if (virDomainGetUUIDString(domain, source_uuid) < 0) {
+        libvirt_failed(&storage, "Cannot read the source VM UUID");
+        goto done;
+    }
+    if (assign_destinations(&storage, name) < 0 ||
+        rewrite_clone(&storage, name, tpm, source_uuid) < 0)
         goto done;
     if (mkdir(storage.directory, 0700) < 0) {
         fail(&storage, "Cannot create %s: %s", storage.directory, strerror(errno));

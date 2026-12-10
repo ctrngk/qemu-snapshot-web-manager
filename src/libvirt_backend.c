@@ -388,38 +388,6 @@ static xmlNodePtr snapshot_xml_child(xmlNodePtr parent, const char *name)
     return NULL;
 }
 
-/* Libvirt preserves description text when a snapshot is copied or redefined.
- * Unmarked descriptions are the plain text used by older snapshots. */
-#define SNAPSHOT_METADATA_PREFIX "qswm:snapshot:v1\n"
-
-static json_t *read_snapshot_metadata(const char *description)
-{
-    if (!str_starts_with(description, SNAPSHOT_METADATA_PREFIX))
-        return NULL;
-
-    json_t *metadata = json_loads(description + sizeof(SNAPSHOT_METADATA_PREFIX) - 1,
-                                  JSON_REJECT_DUPLICATES, NULL);
-    const char *name = json_string_value(json_object_get(metadata, "name"));
-    if (!name || !*name || !json_is_string(json_object_get(metadata, "description"))) {
-        json_decref(metadata);
-        return NULL;
-    }
-    return metadata;
-}
-
-static char *format_snapshot_metadata(const char *name, const char *description)
-{
-    json_t *metadata = json_pack("{s:s, s:s}", "name", name,
-                                 "description", description ? description : "");
-    if (!metadata)
-        return NULL;
-    char *json = json_dumps(metadata, JSON_COMPACT | JSON_ENSURE_ASCII);
-    json_decref(metadata);
-    char *result = json ? str_fmt("%s%s", SNAPSHOT_METADATA_PREFIX, json) : NULL;
-    free(json);
-    return result;
-}
-
 static int snapshot_location_is_external(xmlNodePtr node)
 {
     xmlChar *location = node ? xmlGetProp(node, BAD_CAST "snapshot") : NULL;
@@ -545,7 +513,7 @@ static int lv_list_snapshots(const char *vm_name, snapshot_node_t **tree)
         entries[i].parent_name = xmlNodeGetContent(snapshot_xml_child(parent, "name"));
 
         snap_type_t stype = snapshot_is_external(root) ? SNAP_EXTERNAL : SNAP_INTERNAL;
-        json_t *metadata = read_snapshot_metadata((const char *)desc);
+        json_t *metadata = lv_snapshot_labels_read((const char *)desc);
         const char *description = metadata
             ? json_string_value(json_object_get(metadata, "description")) : (const char *)desc;
         entries[i].node = snapshot_node_new(name, description ? description : "",
@@ -813,7 +781,7 @@ static int lv_create_snapshot(const char *vm_name, const char *snap_name,
         virResetLastError();
     }
 
-    char *metadata = format_snapshot_metadata(snap_name, description);
+    char *metadata = lv_snapshot_labels_format(snap_name, description, NULL);
     char *escaped_desc = metadata ? xml_escape_text(metadata) : NULL;
     char *escaped_parent = current_name ? xml_escape_text(current_name) : NULL;
     char *parent_xml = current_name
@@ -871,105 +839,225 @@ static int lv_create_snapshot(const char *vm_name, const char *snap_name,
     return 0;
 }
 
-/* Redefine only the human-readable metadata, keeping the snapshot ID and state. */
-int lv_edit_snapshot_metadata(const char *vm_name, const char *snap_name,
-                              const char *new_name, const char *new_description)
+typedef struct {
+    virDomainSnapshotPtr snapshot;
+    char *original;
+    xmlDocPtr doc;
+    xmlChar *description;
+    xmlChar *created;
+    json_t *labels;
+    char vm_uuid[VIR_UUID_STRING_BUFLEN];
+    xmlChar *prepared;
+} snapshot_label_update_t;
+
+static void free_snapshot_label_update(snapshot_label_update_t *update)
 {
-    virDomainPtr dom = lv_lookup_domain_locked(vm_name);
-    if (!dom) return -1;
-    conn_unlock();
+    if (update->snapshot)
+        virDomainSnapshotFree(update->snapshot);
+    free(update->original);
+    xmlFreeDoc(update->doc);
+    xmlFree(update->description);
+    xmlFree(update->created);
+    xmlFree(update->prepared);
+    json_decref(update->labels);
+}
 
-    virDomainSnapshotPtr snap =
-        virDomainSnapshotLookupByName(dom, snap_name, 0);
-    if (!snap) {
-        snprintf(lv_last_error, sizeof(lv_last_error),
-                 "Snapshot '%s' not found", snap_name);
-        virDomainFree(dom);
+static const char *snapshot_label_origin(const snapshot_label_update_t *update)
+{
+    const char *origin = json_string_value(json_object_get(update->labels, "label_origin"));
+    return origin && *origin ? origin : update->vm_uuid;
+}
+
+static void snapshot_label_error(const char *action)
+{
+    const virError *error = virGetLastError();
+    snprintf(lv_last_error, sizeof(lv_last_error), "%s: %s", action,
+             error && error->message ? error->message : "unknown libvirt error");
+}
+
+/* Returns 1 if found, 0 if absent, and -1 if libvirt could not read it. */
+static int load_snapshot_label_update(virDomainPtr dom, const char *id,
+                                      snapshot_label_update_t *update)
+{
+    virDomainSnapshotPtr *snapshots = NULL;
+    int count = virDomainListAllSnapshots(dom, &snapshots, 0);
+    if (count < 0) {
+        snapshot_label_error("Cannot list VM snapshots");
         return -1;
     }
 
-    /* Check if this is the current snapshot */
-    int is_current = 0;
-    virDomainSnapshotPtr cur = virDomainSnapshotCurrent(dom, 0);
-    if (cur) {
-        const char *cur_name = virDomainSnapshotGetName(cur);
-        if (cur_name && strcmp(cur_name, snap_name) == 0)
-            is_current = 1;
-        virDomainSnapshotFree(cur);
+    for (int i = 0; i < count; i++) {
+        if (str_eq(virDomainSnapshotGetName(snapshots[i]), id))
+            update->snapshot = snapshots[i];
+        else
+            virDomainSnapshotFree(snapshots[i]);
     }
+    free(snapshots);
+    if (!update->snapshot)
+        return 0;
 
-    char *xml = virDomainSnapshotGetXMLDesc(snap,
-                    VIR_DOMAIN_SNAPSHOT_XML_SECURE);
-    virDomainSnapshotFree(snap);
-    if (!xml) {
-        snprintf(lv_last_error, sizeof(lv_last_error),
-                 "Failed to get snapshot XML");
-        virDomainFree(dom);
+    if (virDomainGetUUIDString(dom, update->vm_uuid) < 0) {
+        snapshot_label_error("Cannot read VM UUID");
         return -1;
     }
-
-    xmlDocPtr doc = xmlReadDoc(BAD_CAST xml, NULL, NULL, XML_PARSE_NONET);
-    free(xml);
-    xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : NULL;
-    xmlNodePtr desc = snapshot_xml_child(root, "description");
-    xmlChar *old_desc = xmlNodeGetContent(desc);
-    json_t *old_metadata = read_snapshot_metadata((const char *)old_desc);
-    const char *name = old_metadata
-        ? json_string_value(json_object_get(old_metadata, "name")) : snap_name;
-    const char *description = old_metadata
-        ? json_string_value(json_object_get(old_metadata, "description")) : (const char *)old_desc;
-    char *metadata = (old_metadata || new_name)
-        ? format_snapshot_metadata(new_name ? new_name : name,
-                                   new_description ? new_description : description)
-        : str_dup(new_description ? new_description : (description ? description : ""));
-    if (!desc && root)
-        desc = xmlNewChild(root, NULL, BAD_CAST "description", NULL);
-    xmlChar *new_xml = NULL;
-    if (desc && metadata) {
-        xmlNodePtr text = xmlNewText(BAD_CAST metadata);
-        if (text) {
-            xmlNodeSetContent(desc, NULL);
-            xmlAddChild(desc, text);
-            xmlDocDumpMemory(doc, &new_xml, NULL);
-        }
+    update->original = virDomainSnapshotGetXMLDesc(update->snapshot,
+                                                    VIR_DOMAIN_SNAPSHOT_XML_SECURE);
+    if (!update->original) {
+        snapshot_label_error("Cannot read snapshot XML");
+        return -1;
     }
+    update->doc = xmlReadDoc(BAD_CAST update->original, NULL, NULL, XML_PARSE_NONET);
+    if (!update->doc) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "Cannot parse snapshot XML");
+        return -1;
+    }
+    xmlNodePtr root = xmlDocGetRootElement(update->doc);
+    update->created = xmlNodeGetContent(snapshot_xml_child(root, "creationTime"));
+    update->description = xmlNodeGetContent(snapshot_xml_child(root, "description"));
+    update->labels = lv_snapshot_labels_read((const char *)update->description);
+    return 1;
+}
+
+static int prepare_snapshot_label_update(snapshot_label_update_t *update, const char *new_name,
+                                         const char *new_description)
+{
+    const char *name = update->labels
+        ? json_string_value(json_object_get(update->labels, "name"))
+        : virDomainSnapshotGetName(update->snapshot);
+    const char *description = update->labels
+        ? json_string_value(json_object_get(update->labels, "description"))
+        : (const char *)update->description;
+    const char *origin = json_string_value(json_object_get(update->labels, "label_origin"));
+    if (!new_description)
+        new_description = description ? description : "";
+
+    char *metadata = (update->labels || new_name)
+        ? lv_snapshot_labels_format(new_name ? new_name : name, new_description, origin)
+        : str_dup(new_description);
+    if (lv_snapshot_set_description(xmlDocGetRootElement(update->doc), metadata) == 0)
+        xmlDocDumpMemory(update->doc, &update->prepared, NULL);
     free(metadata);
-    json_decref(old_metadata);
-    xmlFree(old_desc);
-    xmlFreeDoc(doc);
+    if (!update->prepared) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "Failed to build modified snapshot XML");
+        return -1;
+    }
+    return 0;
+}
 
-    if (!new_xml) {
-        snprintf(lv_last_error, sizeof(lv_last_error),
-                 "Failed to build modified snapshot XML");
-        virDomainFree(dom);
+static int redefine_snapshot_label(const snapshot_label_update_t *update, const char *xml)
+{
+    int current = virDomainSnapshotIsCurrent(update->snapshot, 0);
+    if (current < 0) {
+        snapshot_label_error("Cannot check the current snapshot");
         return -1;
     }
 
     unsigned int flags = VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE;
-    if (is_current)
+    if (current)
         flags |= VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
-
-    virDomainSnapshotPtr new_snap =
-        virDomainSnapshotCreateXML(dom, (const char *)new_xml, flags);
-    xmlFree(new_xml);
-
-    if (!new_snap) {
-        virErrorPtr err = virGetLastError();
-        if (err && err->message)
-            snprintf(lv_last_error, sizeof(lv_last_error), "%s", err->message);
-        else
-            snprintf(lv_last_error, sizeof(lv_last_error), "REDEFINE failed");
-        virDomainFree(dom);
+    virDomainPtr dom = virDomainSnapshotGetDomain(update->snapshot);
+    virDomainSnapshotPtr snap = virDomainSnapshotCreateXML(dom, xml, flags);
+    if (!snap) {
+        snapshot_label_error("Cannot update snapshot metadata");
         return -1;
     }
-
-    virDomainSnapshotFree(new_snap);
-    virDomainFree(dom);
-    log_msg(LOG_INFO, "libvirt: updated metadata for snapshot '%s' on '%s'",
-            snap_name, vm_name);
+    virDomainSnapshotFree(snap);
     return 0;
 }
 
+static int apply_snapshot_label_updates(snapshot_label_update_t *updates, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (redefine_snapshot_label(&updates[i], (const char *)updates[i].prepared) == 0)
+            continue;
+
+        char error[sizeof(lv_last_error)];
+        snprintf(error, sizeof(error), "%s", lv_last_error);
+        int rollback_failed = 0;
+        for (int j = i - 1; j >= 0; j--) {
+            if (redefine_snapshot_label(&updates[j], updates[j].original) < 0) {
+                virDomainPtr dom = virDomainSnapshotGetDomain(updates[j].snapshot);
+                log_msg(LOG_ERROR, "Cannot restore the prior snapshot label on %s: %s",
+                        virDomainGetName(dom), lv_last_error);
+                rollback_failed = 1;
+            }
+        }
+        snprintf(lv_last_error, sizeof(lv_last_error), "%.870s%s", error,
+                 rollback_failed ? ". Some linked names could not be restored. Retry the rename." : "");
+        return -1;
+    }
+    return 0;
+}
+
+int lv_edit_snapshot_metadata(const char *vm_name, const char *snap_name,
+                              const char *new_name, const char *new_description)
+{
+    virDomainPtr dom = lv_lookup_domain_locked(vm_name);
+    if (!dom)
+        return -1;
+    conn_unlock();
+
+    int rc = -1;
+    virDomainPtr *domains = NULL;
+    int domain_count = 0;
+    int update_count = 0;
+    snapshot_label_update_t *updates = NULL;
+    if (new_name) {
+        domain_count = virConnectListAllDomains(virDomainGetConnect(dom), &domains, 0);
+        if (domain_count < 0) {
+            snapshot_label_error("Cannot look up linked VMs");
+            goto done;
+        }
+    }
+    updates = calloc((size_t)domain_count + 1, sizeof(*updates));
+    if (!updates) {
+        snprintf(lv_last_error, sizeof(lv_last_error), "Out of memory while updating snapshot metadata");
+        goto done;
+    }
+
+    int found = load_snapshot_label_update(dom, snap_name, &updates[update_count++]);
+    if (found <= 0) {
+        if (found == 0)
+            snprintf(lv_last_error, sizeof(lv_last_error), "Snapshot '%s' not found", snap_name);
+        goto done;
+    }
+    if (prepare_snapshot_label_update(&updates[0], new_name, new_description) < 0)
+        goto done;
+
+    for (int i = 0; i < domain_count; i++) {
+        if (str_eq(virDomainGetName(domains[i]), vm_name))
+            continue;
+        snapshot_label_update_t *peer = &updates[update_count++];
+        found = load_snapshot_label_update(domains[i], snap_name, peer);
+        if (found < 0)
+            goto done;
+        /* A cloned snapshot carries its original VM UUID. Its unmarked
+         * original uses its own UUID. The timestamp guards reused legacy IDs. */
+        if (found == 0 || !str_eq(snapshot_label_origin(peer), snapshot_label_origin(&updates[0])) ||
+            !updates[0].created || !str_eq((const char *)peer->created, (const char *)updates[0].created)) {
+            free_snapshot_label_update(peer);
+            memset(peer, 0, sizeof(*peer));
+            update_count--;
+            continue;
+        }
+        if (prepare_snapshot_label_update(peer, new_name, NULL) < 0)
+            goto done;
+    }
+
+    rc = apply_snapshot_label_updates(updates, update_count);
+    if (rc == 0)
+        log_msg(LOG_INFO, "libvirt: updated snapshot '%s' on %d VM(s)", snap_name, update_count);
+
+done:
+    for (int i = 0; i < update_count; i++)
+        free_snapshot_label_update(&updates[i]);
+    free(updates);
+    for (int i = 0; i < domain_count; i++)
+        virDomainFree(domains[i]);
+    free(domains);
+    virDomainFree(dom);
+    return rc;
+}
 static int lv_delete_snapshot(const char *vm_name, const char *snap_name,
                               int auto_merge)
 {

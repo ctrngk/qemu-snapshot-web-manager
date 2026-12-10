@@ -201,6 +201,28 @@ test "$(vir snapshot-current copy --name)" = second
 test "$(vir snapshot-parent copy second)" = first
 curl -fsS "$url/api/vms/copy/snapshots/first" >"$scratch/detail"
 rg -Fq 'First disk checkpoint' "$scratch/detail"
+
+qemu-img create -q -f qcow2 "$images/base/unrelated.qcow2" 32M
+define_vm unrelated "$images/base/unrelated.qcow2"
+vir snapshot-create-as unrelated first
+source_snapshot="$url/api/vms/source/snapshots/first"
+copy_snapshot="$url/api/vms/copy/snapshots/first"
+curl -fsS --request PUT --data-urlencode 'name=Renamed on source' \
+    --data-urlencode 'description=Source note' "$source_snapshot" >/dev/null
+curl -fsS "$copy_snapshot" >"$scratch/detail"
+rg -Fq 'Renamed on source' "$scratch/detail"
+if rg -Fq 'Source note' "$scratch/detail"; then
+    printf 'Description was synchronized with the name.\n' >&2
+    exit 1
+fi
+curl -fsS --request PUT --data-urlencode 'name=Renamed on copy' "$copy_snapshot" >/dev/null
+curl -fsS "$source_snapshot" >"$scratch/detail"
+rg -Fq 'Renamed on copy' "$scratch/detail"
+rg -Fq 'Source note' "$scratch/detail"
+curl -fsS "$url/api/vms/unrelated/snapshots/first" >"$scratch/detail"
+rg -Fq '<h3>first</h3>' "$scratch/detail"
+vir undefine unrelated --snapshots-metadata
+
 define_vm peer "$base"
 operation 409 source delete confirm_name source
 rg -q 'also used by peer' "$scratch/response"
@@ -218,6 +240,10 @@ vir snapshot-revert copy first
 # Libvirt can discard the second overlay while keeping the second snapshot.
 operation 200 copy clone new_name reverted-copy
 test "$(vir snapshot-current reverted-copy --name)" = first
+curl -fsS --request PUT --data-urlencode 'name=Renamed on descendant' \
+    "$url/api/vms/reverted-copy/snapshots/first" >/dev/null
+curl -fsS "$copy_snapshot" >"$scratch/detail"
+rg -Fq 'Renamed on descendant' "$scratch/detail"
 operation 200 reverted-copy delete confirm_name reverted-copy
 operation 200 copy delete confirm_name copy
 test ! -e "$images/overlays/copy"

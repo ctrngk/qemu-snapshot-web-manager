@@ -630,6 +630,7 @@ static enum MHD_Result handle_edit_snapshot_form(struct MHD_Connection *conn,
         "<div class='form-group'>"
         "<label class='form-label' for='edit-snapshot-name'>Name</label>"
         "<input id='edit-snapshot-name' class='form-input' name='name' value='%s' required>"
+        "<p class='form-hint'>Renaming also updates snapshot copies linked by qswm.</p>"
         "</div>"
         "<div class='form-group'>"
         "<label class='form-label' for='edit-snapshot-description'>Description</label>"

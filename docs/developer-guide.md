@@ -534,6 +534,12 @@ snapshot description field, which carries them through VM cloning and XML
 export. A snapshot with a plain libvirt description uses its ID as its display
 name until you rename it.
 
+qswm adds the source VM UUID to copied snapshot metadata as `label_origin`.
+Clones of clones carry the original UUID forward. A rename updates snapshots
+with the same origin UUID, snapshot ID, and creation time. Snapshots without
+an explicit origin use their own VM UUID. Description edits apply to the
+selected snapshot.
+
 Both VM storage POST endpoints require `X-QSWM-VM-Operation: 1`. The backend verifies the submitted UUID against the VM name before touching storage. Clone defines the guest after copying and relinking its files, then imports the snapshot XML parent-first. Delete checks references in the other domains' live and persistent definitions and snapshot metadata before undefining the guest and unlinking its owned files.
 
 If the current VM definition or a saved snapshot definition has a TPM, pass `tpm=new` to allocate fresh emulated TPM state or `tpm=none` to remove the TPM device from the clone and its snapshots. For a VM with no TPM in either place, omit `tpm`.
