@@ -16,6 +16,7 @@ void config_defaults(qswm_config_t *cfg)
              "/usr/local/share/qswm/static");
     snprintf(cfg->dirty_state_path, sizeof(cfg->dirty_state_path),
              DIRTY_STATE_DEFAULT_PATH);
+    cfg->clone_root[0] = '\0';
 }
 
 void config_parse_line(qswm_config_t *cfg, const char *key, const char *value)
@@ -31,6 +32,8 @@ void config_parse_line(qswm_config_t *cfg, const char *key, const char *value)
     else if (strcmp(key, "dirty_state_path") == 0)
         snprintf(cfg->dirty_state_path, sizeof(cfg->dirty_state_path),
                  "%s", value);
+    else if (strcmp(key, "clone_root") == 0)
+        snprintf(cfg->clone_root, sizeof(cfg->clone_root), "%s", value);
     /* unknown keys silently ignored */
 }
 

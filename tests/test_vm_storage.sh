@@ -64,15 +64,23 @@ XML
     vir define "$scratch/domain.xml"
 }
 
-port=$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1])')
-env "${session_env[@]}" ./build/qswm --uri qemu:///session --port "$port" \
-    --static-dir static --dirty-state "$scratch/state.json" >"$scratch/server.log" 2>&1 &
-server_pid=$!
-url="http://127.0.0.1:$port"
-for attempt in {1..50}; do
-    curl -fsS "$url/api/ping" >/dev/null 2>&1 && break
-    sleep .1
-done
+start_server() {
+    local port
+    port=$(python3 -c 'import socket; sock = socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1])')
+    env "${session_env[@]}" ./build/qswm --uri qemu:///session --port "$port" \
+        --static-dir static --dirty-state "$scratch/state.json" "$@" >"$scratch/server.log" 2>&1 &
+    server_pid=$!
+    url="http://127.0.0.1:$port"
+    for attempt in {1..50}; do
+        curl -fsS "$url/api/ping" >/dev/null 2>&1 && return
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+            return 1
+        fi
+        sleep .1
+    done
+    return 1
+}
+start_server --clone-root ""
 
 operation() {
     local expected=$1 vm=$2 action=$3 field=$4 value=$5 uuid status
@@ -92,6 +100,33 @@ clone_form() {
     local vm=$1
     curl -fsS "$url/api/vms/$vm/clone/form?uuid=$(vir domuuid "$vm")"
 }
+
+mkdir "$images/dedicated-source"
+dedicated_disk="$images/dedicated-source/dedicated-source.qcow2"
+qemu-img create -q -f qcow2 "$dedicated_disk" 32M
+define_vm dedicated-source "$dedicated_disk"
+operation 200 dedicated-source clone new_name dedicated-copy
+clone_disk=$(vir domblklist dedicated-copy --inactive | awk '$1 == "vda" { print $2 }')
+if [[ "$clone_disk" != "$images/dedicated-copy/1.qcow2" ]]; then
+    printf 'Expected a sibling clone directory, got %s\n' "$clone_disk" >&2
+    exit 1
+fi
+rg -Fq "$images/dedicated-copy" "$scratch/response"
+test -s "$images/dedicated-copy/dedicated-copy.xml"
+test -d "$images/dedicated-copy/snapshots"
+test ! -e "$images/dedicated-copy/snapshots/current"
+operation 200 dedicated-copy delete confirm_name dedicated-copy
+test ! -e "$images/dedicated-copy"
+test -f "$dedicated_disk"
+vir snapshot-create-as dedicated-source on-another-path --disk-only --atomic \
+    --diskspec "vda,file=$images/dedicated-overlay.qcow2"
+operation 200 dedicated-source clone new_name dedicated-copy
+test "$(vir domblklist dedicated-copy --inactive | awk '$1 == "vda" { print $2 }')" \
+    = "$images/dedicated-copy/1.qcow2"
+rg -Fq "$images/dedicated-copy" "$scratch/response"
+operation 200 dedicated-copy delete confirm_name dedicated-copy
+test ! -e "$images/dedicated-copy"
+vir undefine dedicated-source --snapshots-metadata
 
 qemu-img create -q -f qcow2 "$images/history.qcow2" 32M
 define_vm history "$images/history.qcow2"
@@ -197,6 +232,7 @@ qemu-io -f qcow2 -c 'write -P 0x5c 512 512' "$second"
 curl -fsS --request PUT --data-urlencode 'name=First disk checkpoint' "$url/api/vms/source/snapshots/first" >/dev/null
 
 operation 200 source clone new_name copy
+rg -Fq "$images/overlays/copy" "$scratch/response"
 test "$(vir snapshot-current copy --name)" = second
 test "$(vir snapshot-parent copy second)" = first
 curl -fsS "$url/api/vms/copy/snapshots/first" >"$scratch/detail"
@@ -298,4 +334,76 @@ if [[ ${QSWM_TEST_TPM:-0} == 1 ]]; then
     operation 200 no-tpm delete confirm_name no-tpm
     test "$(sha256sum "$state/tpm2-00.permall")" = "$source_state"
 fi
+
+kill "$server_pid"
+wait "$server_pid"
+mkdir "$images/vms" "$images/vms/windows-folder"
+windows_dir="$images/vms/windows-folder"
+windows_disk="$windows_dir/windows.qcow2"
+chmod 0750 "$windows_dir"
+mkdir -m 0770 "$windows_dir/snapshots"
+qemu-img create -q -f qcow2 "$windows_disk" 32M
+define_vm win-test "$windows_disk" "<graphics type='vnc' port='-1' autoport='yes' passwd='qswmtest'/>"
+vir snapshot-create-as win-test 'inside & image'
+vir snapshot-create-as win-test outside-folder --disk-only --atomic \
+    --diskspec "vda,file=$images/windows-overlay.qcow2"
+vir dumpxml --inactive win-test >"$windows_dir/win-test.xml"
+vir snapshot-dumpxml win-test 'inside & image' >"$windows_dir/snapshots/inside & image.xml"
+vir snapshot-dumpxml win-test outside-folder >"$windows_dir/snapshots/outside-folder.xml"
+vir snapshot-current win-test --name >"$windows_dir/snapshots/current"
+chmod 0640 "$windows_dir/win-test.xml" "$windows_dir/snapshots/inside & image.xml"
+chmod 0660 "$windows_dir/snapshots/outside-folder.xml" "$windows_dir/snapshots/current"
+start_server --clone-root "$images/vms/"
+operation 200 win-test clone new_name win-test-copy
+clone_dir="$images/vms/win-test-copy"
+for entry in . snapshots 'snapshots/inside & image.xml' snapshots/outside-folder.xml snapshots/current; do
+    test "$(stat -c '%a:%u:%g' "$windows_dir/$entry")" = "$(stat -c '%a:%u:%g' "$clone_dir/$entry")"
+done
+test "$(stat -c '%a:%u:%g' "$windows_dir/win-test.xml")" = "$(stat -c '%a:%u:%g' "$clone_dir/win-test-copy.xml")"
+test "$(stat -c '%a' "$clone_dir/snapshots/.qswm-export.json")" = 600
+vir dumpxml --security-info win-test-copy | rg -q 'qswmtest'
+test "$(vir domblklist win-test-copy --inactive | awk '$1 == "vda" { print $2 }')" \
+    = "$clone_dir/1.qcow2"
+rg -Fq "$clone_dir" "$scratch/response"
+qemu-img info --output=json --backing-chain "$clone_dir/1.qcow2" | python3 -c '
+import json, pathlib, sys
+images = json.load(sys.stdin)
+directory = pathlib.Path(sys.argv[1])
+assert len(images) == 2, images
+assert all(pathlib.Path(image["filename"]).parent == directory for image in images), images
+assert [snapshot["name"] for snapshot in images[1]["snapshots"]] == ["inside & image"]
+' "$clone_dir"
+vir snapshot-dumpxml win-test-copy outside-folder | rg -F "$clone_dir/" >/dev/null
+python3 - "$clone_dir" "$(vir domuuid win-test-copy)" <<'PY'
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+directory = pathlib.Path(sys.argv[1])
+uuid = sys.argv[2]
+domain = ET.parse(directory / "win-test-copy.xml").getroot()
+assert domain.findtext("name") == "win-test-copy"
+assert domain.findtext("uuid") == uuid
+assert domain.find("./devices/graphics").get("passwd") is None
+assert domain.find("./devices/disk/source").get("file") == str(directory / "1.qcow2")
+
+snapshots = directory / "snapshots"
+assert sorted(file.name for file in snapshots.glob("*.xml")) == ["inside & image.xml", "outside-folder.xml"]
+assert (snapshots / "current").read_text() == "outside-folder\n"
+for file in snapshots.glob("*.xml"):
+    snapshot = ET.parse(file).getroot()
+    assert snapshot.findtext("name") == file.stem
+    assert snapshot.findtext("domain/uuid") == uuid
+    assert snapshot.find("./domain/devices/graphics").get("passwd") is None
+    sources = snapshot.findall(".//disk/source")
+    assert sources and all(pathlib.Path(source.get("file")).parent == directory for source in sources)
+assert ET.parse(snapshots / "outside-folder.xml").findtext("parent/name") == "inside & image"
+PY
+vir snapshot-create-as win-test-copy after-export --disk-only --atomic \
+    --diskspec "vda,file=$clone_dir/after-export.qcow2"
+test ! -e "$clone_dir/snapshots/after-export.xml"
+test "$(cat "$clone_dir/snapshots/current")" = outside-folder
+touch "$clone_dir/snapshots/keep-user-file.xml"
+operation 200 win-test-copy delete confirm_name win-test-copy
+test "$(find "$clone_dir" -type f -printf '%P\n')" = snapshots/keep-user-file.xml
 printf 'VM storage integration passed.\n'

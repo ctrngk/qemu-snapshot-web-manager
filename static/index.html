@@ -193,8 +193,19 @@
 
         function finishVmStorageAction(form, event) {
             if (event.detail.xhr.status !== 200) return;
-            var message = form.querySelector('#vm-storage-result').textContent.trim();
-            if (form.dataset.deleting === '1' && window.currentVm === form.dataset.vm) {
+            var result = form.querySelector('#vm-storage-result');
+            if (form.dataset.deleting === '0') {
+                var close = form.querySelector('button[type=button]');
+                var actions = close.parentElement;
+                close.textContent = 'Close';
+                actions.replaceChildren(close);
+                form.replaceChildren(result, actions);
+                close.focus();
+                return;
+            }
+
+            var message = result.textContent.trim();
+            if (window.currentVm === form.dataset.vm) {
                 sessionStorage.setItem('qswm-vm-storage-message', message);
                 window.location.reload();
                 return;

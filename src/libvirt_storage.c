@@ -22,6 +22,7 @@ extern char **environ;
 
 #define STORAGE_NS "urn:qswm:clone-storage:1"
 #define SNAPSHOT_METADATA_PREFIX "qswm:snapshot:v1\n"
+#define EXPORT_MANIFEST ".qswm-export.json"
 #define MAX_BACKING_DEPTH 256
 
 static const char *const snapshot_domain_tags[] = {"domain", "inactiveDomain"};
@@ -753,10 +754,50 @@ static void load_clone_backing(storage_t *storage)
     free(directory);
 }
 
-static int assign_destinations(storage_t *storage, const char *name)
+static char *source_vm_directory(const storage_t *storage, const char *source_name)
 {
-    char *parent = parent_directory(storage->images[storage->first_disk].source);
-    storage->directory = parent ? str_fmt("%s/%s", parent, name) : NULL;
+    /* The first disk can be an overlay outside the directory with the VM's
+     * original disk and exported definition. */
+    char *definition = strchr(source_name, '/') ? NULL : str_fmt("%s.xml", source_name);
+    char *definition_directory = NULL;
+    for (size_t i = storage->first_disk; i != SIZE_MAX; i = storage->images[i].backing) {
+        char *directory = parent_directory(storage->images[i].source);
+        if (!directory)
+            break;
+        if (str_eq(strrchr(directory, '/') + 1, source_name)) {
+            free(definition);
+            free(definition_directory);
+            return directory;
+        }
+        char *path = definition && !definition_directory ? str_fmt("%s/%s", directory, definition)
+                                                         : NULL;
+        struct stat stat;
+        if (path && lstat(path, &stat) == 0 && S_ISREG(stat.st_mode))
+            definition_directory = directory;
+        else
+            free(directory);
+        free(path);
+    }
+    free(definition);
+    return definition_directory ? definition_directory
+                                : parent_directory(storage->images[storage->first_disk].source);
+}
+
+static int assign_destinations(storage_t *storage, const char *source_name,
+                               const char *source_directory, const char *name, const char *clone_root)
+{
+    char *parent;
+    if (*clone_root)
+        parent = realpath(clone_root, NULL);
+    else if (str_eq(strrchr(source_directory, '/') + 1, source_name))
+        parent = parent_directory(source_directory);
+    else
+        parent = parent_directory(storage->images[storage->first_disk].source);
+    if (!parent && *clone_root)
+        return fail(storage, "Cannot resolve the configured clone root %s: %s",
+                    clone_root, strerror(errno));
+    storage->directory = parent ? str_fmt("%s%s%s", parent, str_eq(parent, "/") ? "" : "/", name)
+                                : NULL;
     free(parent);
     if (!storage->directory)
         return fail(storage, "Cannot allocate a clone directory path");
@@ -820,6 +861,13 @@ static int copy_contents(int from, int to, off_t size)
     return ftruncate(to, size);
 }
 
+static int apply_permissions(int fd, const struct stat *reference)
+{
+    if (geteuid() == 0 && fchown(fd, reference->st_uid, reference->st_gid) < 0)
+        return -1;
+    return fchmod(fd, reference->st_mode & 0777);
+}
+
 static int copy_image(storage_t *storage, image_t *image)
 {
     int from = open(image->source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -840,8 +888,7 @@ static int copy_image(storage_t *storage, image_t *image)
     }
     image->created = true;
     if (copy_contents(from, to, stat.st_size) < 0 ||
-        (geteuid() == 0 && fchown(to, stat.st_uid, stat.st_gid) < 0) ||
-        fchmod(to, stat.st_mode & 0777) < 0 || fsync(to) < 0) {
+        apply_permissions(to, &stat) < 0 || fsync(to) < 0) {
         rc = fail(storage, "Cannot copy %s: %s", image->source, strerror(errno));
     } else if (fstat(from, &stat) < 0 || !unchanged(&stat, &image->stat)) {
         rc = fail(storage, "Source storage changed during the clone: %s", image->source);
@@ -912,6 +959,210 @@ static bool valid_name(const char *name)
         return false;
     return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
            strlen(name);
+}
+
+static bool xml_export_name(const char *name)
+{
+    const char *extension = name ? strrchr(name, '.') : NULL;
+    return extension && extension != name && str_eq(extension, ".xml") && !strchr(name, '/');
+}
+
+static int write_export(storage_t *storage, int directory, const char *name,
+                        const char *data, const struct stat *permissions)
+{
+    int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return fail(storage, "Cannot create clone export %s: %s", name, strerror(errno));
+
+    FILE *file = fdopen(fd, "wb");
+    int rc = 0;
+    if (!file) {
+        rc = fail(storage, "Cannot open clone export %s: %s", name, strerror(errno));
+        close(fd);
+    } else {
+        if (fputs(data, file) == EOF || fflush(file) < 0 ||
+            apply_permissions(fd, permissions) < 0 || fsync(fd) < 0)
+            rc = fail(storage, "Cannot write clone export %s: %s", name, strerror(errno));
+        if (fclose(file) < 0 && rc == 0)
+            rc = fail(storage, "Cannot close clone export %s: %s", name, strerror(errno));
+    }
+    if (rc < 0)
+        unlinkat(directory, name, 0);
+    return rc;
+}
+
+static struct stat export_permissions(int directory, const char *name)
+{
+    struct stat stat;
+    if (directory >= 0 && name && fstatat(directory, name, &stat, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(stat.st_mode))
+        return stat;
+    return (struct stat){.st_uid = geteuid(), .st_gid = getegid(), .st_mode = 0644};
+}
+
+static int unlink_export(int directory, const char *name)
+{
+    return unlinkat(directory, name, 0) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+/* The manifest records the files created for the one-time export. Snapshot
+ * changes and user-added files must not affect which exports we own. */
+static int remove_export_files(int directory, int snapshots, const char *domain_file,
+                               json_t *files)
+{
+    size_t index;
+    json_t *entry;
+    int rc = unlink_export(directory, domain_file);
+    json_array_foreach(files, index, entry) {
+        const char *name = json_string_value(entry);
+        if ((xml_export_name(name) || str_eq(name, "current")) && unlink_export(snapshots, name) < 0)
+            rc = -1;
+    }
+    if (rc == 0)
+        rc = unlink_export(snapshots, EXPORT_MANIFEST);
+    if (rc == 0)
+        unlinkat(directory, "snapshots", AT_REMOVEDIR); /* Keep user-added files. */
+    return rc;
+}
+
+static int export_clone(storage_t *storage, virDomainPtr clone, const char *source_name,
+                        int source_directory, const struct stat *directory_mode)
+{
+    char *domain_file = str_fmt("%s.xml", virDomainGetName(clone));
+    char *source_domain_file = strchr(source_name, '/') ? NULL : str_fmt("%s.xml", source_name);
+    json_t *manifest = domain_file ? json_pack("{s:s, s:s, s:[]}",
+                          "uuid", storage->uuid, "domain", domain_file, "files") : NULL;
+    int source_snapshots = source_directory < 0 ? -1
+                         : openat(source_directory, "snapshots",
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int directory = -1, snapshots = -1, rc = -1;
+    bool created = false;
+    json_t *files = json_object_get(manifest, "files");
+    if (!manifest) {
+        fail(storage, "Cannot allocate clone export metadata");
+        goto done;
+    }
+    directory = open(storage->directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0 || mkdirat(directory, "snapshots", 0700) < 0) {
+        fail(storage, "Cannot create the clone's snapshots directory: %s", strerror(errno));
+        goto done;
+    }
+    created = true;
+    snapshots = openat(directory, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (snapshots < 0) {
+        fail(storage, "Cannot open the clone's snapshots directory: %s", strerror(errno));
+        goto done;
+    }
+    /* Use libvirt's public XML for exports that may be readable by other users. */
+    struct stat domain_mode = export_permissions(source_directory, source_domain_file);
+    char *domain_xml = virDomainGetXMLDesc(clone, VIR_DOMAIN_XML_INACTIVE);
+    if (!domain_xml) {
+        libvirt_failed(storage, "Cannot read cloned VM XML for export");
+        goto done;
+    }
+    int status = write_export(storage, directory, domain_file, domain_xml, &domain_mode);
+    free(domain_xml);
+    if (status < 0)
+        goto done;
+
+    for (int i = 0; i < storage->snapshot_count; i++) {
+        snapshot_t *snapshot = &storage->snapshots[i];
+        xmlChar *id = xmlNodeGetContent(child(xmlDocGetRootElement(snapshot->xml), "name"));
+        char *filename = id && *id ? str_fmt("%s.xml", id) : NULL;
+        char *current = id && snapshot->current ? str_fmt("%s\n", id) : NULL;
+        status = -1;
+        if (!xml_export_name(filename) || (snapshot->current && !current) ||
+            json_array_append_new(files, json_string(filename)) < 0 ||
+            (current && json_array_append_new(files, json_string("current")) < 0)) {
+            fail(storage, "Cannot name a cloned snapshot export");
+        } else {
+            virDomainSnapshotPtr exported = virDomainSnapshotLookupByName(clone, (const char *)id, 0);
+            char *xml = exported ? virDomainSnapshotGetXMLDesc(exported, 0) : NULL;
+            if (!xml) {
+                libvirt_failed(storage, "Cannot read cloned snapshot XML for export");
+            } else {
+                struct stat snapshot_mode = export_permissions(source_snapshots, filename);
+                status = write_export(storage, snapshots, filename, xml, &snapshot_mode);
+                if (status == 0 && current) {
+                    struct stat current_mode = export_permissions(source_snapshots, "current");
+                    status = write_export(storage, snapshots, "current", current, &current_mode);
+                }
+            }
+            free(xml);
+            if (exported)
+                virDomainSnapshotFree(exported);
+        }
+        xmlFree(id);
+        free(current);
+        free(filename);
+        if (status < 0)
+            goto done;
+    }
+
+    char *inventory = json_dumps(manifest, JSON_COMPACT);
+    struct stat manifest_mode = {.st_uid = geteuid(), .st_gid = getegid(), .st_mode = 0600};
+    rc = inventory ? write_export(storage, snapshots, EXPORT_MANIFEST, inventory, &manifest_mode)
+                   : fail(storage, "Cannot serialize clone export metadata");
+    free(inventory);
+    if (rc == 0) {
+        struct stat snapshot_directory_mode = {
+            .st_uid = geteuid(), .st_gid = getegid(), .st_mode = 0755
+        };
+        if ((source_snapshots >= 0 && fstat(source_snapshots, &snapshot_directory_mode) < 0) ||
+            apply_permissions(snapshots, &snapshot_directory_mode) < 0)
+            rc = fail(storage, "Cannot set permissions on the clone's snapshots directory: %s",
+                      strerror(errno));
+    }
+    if (rc == 0 && apply_permissions(directory, directory_mode) < 0)
+        rc = fail(storage, "Cannot set permissions on %s: %s", storage->directory, strerror(errno));
+done:
+    if (snapshots >= 0) {
+        if (rc < 0)
+            remove_export_files(directory, snapshots, domain_file, files);
+        close(snapshots);
+    } else if (created) {
+        unlinkat(directory, "snapshots", AT_REMOVEDIR);
+    }
+    if (directory >= 0)
+        close(directory);
+    if (source_snapshots >= 0)
+        close(source_snapshots);
+    json_decref(manifest);
+    free(source_domain_file);
+    free(domain_file);
+    return rc;
+}
+
+static int delete_clone_exports(const char *directory, const char *uuid)
+{
+    int folder = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (folder < 0)
+        return -1;
+    int rc = 0;
+    int snapshots = openat(folder, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (snapshots >= 0) {
+        int fd = openat(snapshots, EXPORT_MANIFEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat stat;
+            json_t *manifest = fstat(fd, &stat) == 0 && S_ISREG(stat.st_mode) &&
+                               stat.st_uid == geteuid() && !(stat.st_mode & 022)
+                             ? json_loadfd(fd, JSON_REJECT_DUPLICATES, NULL) : NULL;
+            const char *id = json_string_value(json_object_get(manifest, "uuid"));
+            const char *domain_file = json_string_value(json_object_get(manifest, "domain"));
+            json_t *files = json_object_get(manifest, "files");
+            if (str_eq(id, uuid) && xml_export_name(domain_file) && json_is_array(files))
+                rc = remove_export_files(folder, snapshots, domain_file, files);
+            json_decref(manifest);
+            close(fd);
+        } else if (errno != ENOENT) {
+            rc = -1;
+        }
+        close(snapshots);
+    } else if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP) {
+        rc = -1;
+    }
+    close(folder);
+    return rc;
 }
 
 static void remove_node(xmlNodePtr node)
@@ -1026,13 +1277,15 @@ static int define_snapshots(storage_t *storage, virDomainPtr clone)
 }
 
 int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
-                     char *error, size_t size)
+                     const char *clone_root, char **directory, char *error, size_t size)
 {
     storage_t storage = {
         .connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
         .error = error, .error_size = size
     };
     virDomainPtr clone = NULL;
+    char *source_directory = NULL;
+    int source_fd = -1;
     bool directory_created = false;
     int rc = -1;
     if (!valid_name(name)) {
@@ -1052,7 +1305,15 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
         libvirt_failed(&storage, "Cannot read the source VM UUID");
         goto done;
     }
-    if (assign_destinations(&storage, name) < 0 ||
+    const char *source_name = virDomainGetName(domain);
+    struct stat directory_mode;
+    source_directory = source_vm_directory(&storage, source_name);
+    if (!source_directory || stat(source_directory, &directory_mode) < 0) {
+        fail(&storage, "Cannot read the source VM directory permissions");
+        goto done;
+    }
+    source_fd = open(source_directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (assign_destinations(&storage, source_name, source_directory, name, clone_root) < 0 ||
         rewrite_clone(&storage, name, tpm, source_uuid) < 0)
         goto done;
     if (mkdir(storage.directory, 0700) < 0) {
@@ -1079,11 +1340,6 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
             goto done;
         }
     }
-    if (chmod(storage.directory, 0711) < 0) {
-        fail(&storage, "Cannot set permissions on %s: %s", storage.directory, strerror(errno));
-        goto done;
-    }
-
     xmlChar *xml = NULL;
     xmlDocDumpMemory(storage.domain, &xml, NULL);
     if (xml)
@@ -1095,6 +1351,12 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
         goto done;
     }
     rc = define_snapshots(&storage, clone);
+    if (rc == 0)
+        rc = export_clone(&storage, clone, source_name, source_fd, &directory_mode);
+    if (rc == 0) {
+        *directory = storage.directory;
+        storage.directory = NULL;
+    }
 
 done:
     if (rc < 0 && directory_created) {
@@ -1103,6 +1365,8 @@ done:
             fail(&storage, "Clone failed and could not be undone. Inspect %s in libvirt and %s.",
                  name, storage.directory);
         } else {
+            if (delete_clone_exports(storage.directory, storage.uuid) < 0)
+                log_msg(LOG_ERROR, "Cannot remove partial clone exports in %s", storage.directory);
             for (size_t i = 0; i < storage.count; i++)
                 if (storage.images[i].created && unlink(storage.images[i].destination) < 0)
                     log_msg(LOG_ERROR, "Cannot remove partial clone file %s: %s",
@@ -1113,6 +1377,9 @@ done:
     }
     if (clone)
         virDomainFree(clone);
+    if (source_fd >= 0)
+        close(source_fd);
+    free(source_directory);
     free_storage(&storage);
     return rc;
 }
@@ -1412,7 +1679,12 @@ int lv_storage_delete(virDomainPtr domain, char *error, size_t size)
     if (rc == 0 && clone_metadata(root) && storage.first_disk != SIZE_MAX) {
         char *directory = parent_directory(storage.images[storage.first_disk].source);
         if (directory) {
-            rmdir(directory);  /* Only succeed if the clone directory is empty. */
+            char uuid[VIR_UUID_STRING_BUFLEN];
+            if (virDomainGetUUIDString(domain, uuid) < 0 || delete_clone_exports(directory, uuid) < 0)
+                rc = fail(&storage, "The VM was deleted. Some export files could not be removed in %s.",
+                          directory);
+            else
+                rmdir(directory);  /* Only succeed if the clone directory is empty. */
             free(directory);
         }
     }

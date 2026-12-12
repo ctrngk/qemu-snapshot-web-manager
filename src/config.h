@@ -7,6 +7,7 @@ typedef struct {
     char        uri[256];
     char        static_dir[256];
     char        dirty_state_path[256];
+    char        clone_root[512];
 } qswm_config_t;
 
 /* Fill cfg with compiled-in defaults */

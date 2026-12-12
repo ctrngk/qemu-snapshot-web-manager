@@ -137,6 +137,7 @@ Disables systemd units and removes all installed files. Config files in `/etc/qs
 | `--port`, `-p` | `9091` | HTTP listen port |
 | `--static-dir`, `-s` | `./static` | Path to static assets directory |
 | `--uri`, `-u` | `qemu:///system` | Libvirt connection URI |
+| `--clone-root` | Automatic | Parent directory for all new VM clones |
 | `--help`, `-h` | — | Show usage information |
 
 ### Web UI overview
@@ -191,6 +192,7 @@ Files are read in alphabetical order; later files override earlier ones. CLI arg
 | `uri` | `qemu:///system` | Libvirt connection URI |
 | `static_dir` | `/usr/local/share/qswm/static` | Path to static assets |
 | `dirty_state_path` | `/var/lib/qswm/dirty-state.json` | Path to persisted current-state dirty/clean metadata |
+| `clone_root` | Automatic | Absolute path to an existing directory for all new VM clone folders |
 
 ## Architecture
 

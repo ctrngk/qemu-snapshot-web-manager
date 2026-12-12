@@ -988,6 +988,10 @@ textarea.form-input {
     border-color: var(--alert-error-border);
 }
 
+#vm-storage-result {
+    overflow-wrap: anywhere;
+}
+
 /* ===== Snapshot Tree SVG Styles ===== */
 .tree-link {
     fill: none;

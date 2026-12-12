@@ -244,16 +244,22 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
     } else if (tpm_choice && tpm == VM_CLONE_TPM_UNSPECIFIED) {
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Choose New TPM or No TPM.", NULL);
     } else {
-        int rc = deleting ? backend->vm_delete(vm, uuid) : backend->vm_clone(vm, uuid, name, tpm);
+        char *directory = NULL;
+        int rc = deleting ? backend->vm_delete(vm, uuid)
+                          : backend->vm_clone(vm, uuid, name, tpm, &directory);
         if (rc != 0) {
             result = vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), "vmStateChanged");
         } else {
             dirty_state_forget(name);
             if (!deleting && vm_is_dirty(vm, VM_SHUTOFF))
                 dirty_state_mark_dirty(name);
+            char *message = directory ? str_fmt("Clone saved in %s", directory) : NULL;
+            const char *fallback = deleting ? "VM and its owned disks deleted" : "VM cloned";
             result = vm_storage_message(conn, MHD_HTTP_OK,
-                deleting ? "VM and its owned disks deleted" : "VM cloned", "vmStateChanged");
+                                        message ? message : fallback, "vmStateChanged");
+            free(message);
         }
+        free(directory);
     }
     free(uuid);
     free(name);

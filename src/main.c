@@ -29,6 +29,7 @@ static void print_usage(const char *prog)
            "  -s, --static-dir DIR   Static file directory (default: ./static)\n"
            "  -u, --uri URI          Libvirt connection URI (default: qemu:///system)\n"
            "      --dirty-state PATH  Dirty-state JSON path (default: %s)\n"
+           "      --clone-root DIR    Parent directory for all new VM clones\n"
            "  -h, --help             Show this help message\n",
            prog, DIRTY_STATE_DEFAULT_PATH);
 }
@@ -42,12 +43,14 @@ int main(int argc, char *argv[])
     int port = cfg.port;
     const char *static_dir = cfg.static_dir;
     const char *libvirt_uri = cfg.uri;
+    const char *clone_root = cfg.clone_root;
 
     static struct option long_opts[] = {
         { "port",       required_argument, NULL, 'p' },
         { "static-dir", required_argument, NULL, 's' },
         { "uri",        required_argument, NULL, 'u' },
         { "dirty-state", required_argument, NULL, 1000 },
+        { "clone-root", required_argument, NULL, 1001 },
         { "help",        no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 }
     };
@@ -72,6 +75,9 @@ int main(int argc, char *argv[])
             snprintf(cfg.dirty_state_path, sizeof(cfg.dirty_state_path),
                      "%s", optarg);
             break;
+        case 1001:
+            clone_root = optarg;
+            break;
         case 'h':
             print_usage(argv[0]);
             return 0;
@@ -79,6 +85,10 @@ int main(int argc, char *argv[])
             print_usage(argv[0]);
             return 1;
         }
+    }
+    if (*clone_root && *clone_root != '/') {
+        fprintf(stderr, "Clone root must be an absolute path: %s\n", clone_root);
+        return 1;
     }
 
     /* Set up signal handlers for graceful shutdown */
@@ -95,9 +105,12 @@ int main(int argc, char *argv[])
     log_msg(LOG_INFO, "  static-dir: %s", static_dir);
     log_msg(LOG_INFO, "  uri:        %s", libvirt_uri);
     log_msg(LOG_INFO, "  dirty-state: %s", cfg.dirty_state_path);
+    if (*clone_root)
+        log_msg(LOG_INFO, "  clone-root:  %s", clone_root);
 
     /* Initialize libvirt backend */
     vm_backend_t *be = libvirt_backend_get();
+    libvirt_backend_set_clone_root(clone_root);
     backend_set(be);
     if (be->connect(libvirt_uri) != 0) {
         log_msg(LOG_ERROR, "Failed to connect to libvirt");

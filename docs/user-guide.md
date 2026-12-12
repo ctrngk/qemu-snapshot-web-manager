@@ -292,7 +292,7 @@ refresh the page.
 1. Shut down the source VM and wait for its badge to show **shut off**. If libvirt has a managed save, resume the guest and shut it down normally.
 2. Click **Clone VM** on its row in the VM list.
 3. Enter a new name. A clone name can use letters, digits, underscores, dots, and hyphens. Start it with a letter, digit, or underscore. If the source VM or its snapshot history uses a TPM, choose an option in **TPM for the clone** and submit.
-4. When the new VM appears, select it to see the copied snapshot tree. The clone starts in the shut-off state.
+4. The confirmation shows the clone's storage directory. Close it and select the new VM to see the copied snapshot tree. The clone starts in the shut-off state.
 
 The clone gets a new VM UUID and network MAC addresses. It copies the writable disks, file-based UEFI variables, internal qcow2 snapshots, and external disk chains, including the snapshot names, descriptions, parent relationships, and current snapshot. Shared folders and read-only installation media remain references to their existing host locations.
 
@@ -302,7 +302,13 @@ keeps its own snapshot descriptions and saved data.
 
 **New TPM** is selected by default. Libvirt creates a private emulated TPM with fresh keys when the clone starts with a TPM. This uses `swtpm` on the host. **No TPM** removes the device from the clone and its saved configurations. The original TPM state belongs to the source VM. Either choice can require a recovery key for a BitLocker-protected disk that used the original TPM. [Libvirt TPM documentation](https://libvirt.org/formatdomain.html#tpm-device), [Microsoft BitLocker recovery guidance](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)
 
-qswm creates a subdirectory named after the clone beside the source VM's first writable disk. All copied disks and backing files go into that subdirectory, including files originally stored on other mounts. The copy keeps sparse regions and uses filesystem reflinks when available. Both the operation and the resulting clone are independent of the source filesystem type.
+qswm creates a directory named after the clone. To keep all new clone directories under one parent, set `clone_root = /vmpool/vms` in an [application config drop-in](../README.md#configuration) or start qswm with `--clone-root /vmpool/vms`. The parent must already exist and be writable by qswm.
+
+When no clone root is configured, qswm looks for a directory named after the source VM in the first writable disk's backing chain. It creates the clone beside that directory. For example, a VM named `rocky` with a disk at `/vmpool/vms/rocky/rocky.qcow2` gets a clone named `rocky-copy` at `/vmpool/vms/rocky-copy/`. If qswm finds no matching directory, it creates the clone inside the folder containing the first writable disk.
+
+All copied disks, external snapshot overlays, and backing files go into the clone directory, including files originally stored on other mounts. Internal snapshots stay inside the copied qcow2 images. The copy keeps sparse regions and uses filesystem reflinks when available. Both the operation and the resulting clone are independent of the source filesystem type.
+
+At clone time, qswm also exports the clone's definition to `<clone-name>.xml` and writes one XML file per snapshot in `snapshots/`. When the clone has a current snapshot, `snapshots/current` records its ID. The XML points to the clone's storage and uses libvirt's export without sensitive fields. The clone copies the source directory and export permissions where matching files exist. When qswm runs as root, it also copies their ownership. If the source has no export, qswm uses mode `0755` for the snapshots directory and `0644` for the exported files. These files capture the initial clone state. Libvirt manages the live definitions and any later snapshot changes.
 
 ### Deleting a VM and its disks
 

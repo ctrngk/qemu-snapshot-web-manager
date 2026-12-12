@@ -66,8 +66,9 @@ typedef struct vm_backend {
     int  (*vm_pause)(const char *vm_name);
     int  (*vm_resume)(const char *vm_name);
     int  (*vm_clone_has_tpm)(const char *vm_name, const char *uuid);
+    /* On success, the caller owns the returned directory path. */
     int  (*vm_clone)(const char *vm_name, const char *uuid, const char *new_name,
-                     vm_clone_tpm_t tpm);
+                     vm_clone_tpm_t tpm, char **directory);
     int  (*vm_delete)(const char *vm_name, const char *uuid);
 
     /* Snapshot operations */
