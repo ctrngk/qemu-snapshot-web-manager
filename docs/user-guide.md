@@ -302,7 +302,11 @@ keeps its own snapshot descriptions and saved data.
 
 **New TPM** is selected by default. Libvirt creates a private emulated TPM with fresh keys when the clone starts with a TPM. This uses `swtpm` on the host. **No TPM** removes the device from the clone and its saved configurations. The original TPM state belongs to the source VM. Either choice can require a recovery key for a BitLocker-protected disk that used the original TPM. [Libvirt TPM documentation](https://libvirt.org/formatdomain.html#tpm-device), [Microsoft BitLocker recovery guidance](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)
 
-qswm creates a directory named after the clone inside the selected parent. Set `clone_root = /vmpool/vms` in an [application config drop-in](../README.md#configuration) or start qswm with `--clone-root /vmpool/vms` to preselect that folder and enable browsing inside it. Add a `clone_location = /path/to/folder` line or a `--clone-location /path/to/folder` argument for each additional folder to browse. The selected parent must already exist and be writable by qswm.
+qswm creates a directory named after the clone inside the selected parent. **Browse** includes writable volumes mounted under `/run/media`, `/media`, and `/mnt` on Linux, including internal and external NTFS and exFAT volumes. Mount the volume in the host OS first, then open it in **Browse**. Use **New Folder** to create a parent of your choice or select any existing writable folder on the volume.
+
+Set `clone_root = /vmpool/vms` in an [application config drop-in](../README.md#configuration) or start qswm with `--clone-root /vmpool/vms` to preselect that folder. Add a `clone_location = /path/to/folder` line or a `--clone-location /path/to/folder` argument for a custom location.
+
+On exFAT, mount options determine ownership and permissions for the clone and its exports. For a system libvirt connection, the QEMU account needs permission to traverse the mount path and write to the disk files. For example, `gid=<QEMU group ID>,fmask=0117,dmask=0007` grants the chosen group access to the files and directories on an exFAT mount. exFAT allocates space for the full length of each copied image file. On SELinux hosts, starting a VM on an NTFS-3G mount also requires a policy that allows QEMU access to the FUSE filesystem.
 
 When no clone root is configured, **Automatic** is selected by default. In that mode, qswm looks for a directory named after the source VM in the first writable disk's backing chain. It creates the clone beside that directory. For example, a VM named `rocky` with a disk at `/vmpool/vms/rocky/rocky.qcow2` gets a clone named `rocky-copy` at `/vmpool/vms/rocky-copy/`. If qswm finds no matching directory, it creates the clone inside the folder containing the first writable disk.
 
@@ -327,7 +331,7 @@ Storage checks are scoped to the configured libvirt connection. Coordinate any c
 - The qswm process needs read access to the disk chain and write access to the directories where it creates or removes files. The cloned disks must also be accessible to libvirt and QEMU.
 - Use the web interface on a trusted network or behind an authenticated proxy. qswm does not provide a login.
 
-The packaged systemd service already allows writes under `/var/lib/libvirt`. For storage on an additional mount, such as `/tank/vms` on ZFS, run `sudo systemctl edit qswm.service` and add the applicable directories. Include any other mount that contains disk files you plan to delete.
+The packaged systemd service allows writes under `/var/lib/libvirt` and the standard mount locations `/run/media`, `/media`, and `/mnt`. For storage elsewhere, such as `/tank/vms` on ZFS, run `sudo systemctl edit qswm.service` and add the applicable directories. Include any other mount that contains disk files you plan to delete.
 
 ```ini
 [Service]

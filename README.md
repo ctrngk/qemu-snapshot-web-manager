@@ -158,7 +158,7 @@ The interface uses a three-panel layout:
 
 ### Clone or delete a VM
 
-Shut down the VM, then use **Clone VM** or **Delete VM** on its row in the left panel. Enter a new name and use **Browse** to choose where to save the clone. If the source uses a TPM, choose **New TPM** or **No TPM**. To delete a VM and its owned disks, type its existing name to confirm.
+Shut down the VM, then use **Clone VM** or **Delete VM** on its row in the left panel. Enter a new name and use **Browse** to choose where to save the clone. On Linux, the picker discovers mounted writable volumes such as NTFS and exFAT under `/run/media`, `/media`, and `/mnt`. Open a volume and choose an existing folder or use **New Folder**. If the source uses a TPM, choose **New TPM** or **No TPM**. To delete a VM and its owned disks, type its existing name to confirm.
 
 These actions are built into qswm for local libvirt VMs with file-backed raw or qcow2 disks. The same workflow applies on ZFS, ext4, and Btrfs. See the [VM storage guide](docs/user-guide.md#cloning-a-vm) for supported storage, snapshot behavior, and systemd permissions for disks on a custom mount.
 

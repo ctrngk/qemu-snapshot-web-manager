@@ -14,7 +14,7 @@ User=root
 
 # Security hardening
 ProtectSystem=strict
-ReadWritePaths=/var/lib/libvirt
+ReadWritePaths=/var/lib/libvirt -/run/media -/media -/mnt
 ProtectHome=read-only
 NoNewPrivileges=no
 PrivateTmp=yes

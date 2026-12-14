@@ -240,8 +240,8 @@
             if (event.detail.xhr.status !== 200) return;
             var result = form.querySelector('#vm-storage-result');
             if (form.dataset.deleting === '0') {
-                var close = form.querySelector('button[type=button]');
-                var actions = close.parentElement;
+                var actions = form.querySelector('.modal-actions');
+                var close = actions.querySelector('button[type=button]');
                 close.textContent = 'Close';
                 actions.replaceChildren(close);
                 form.replaceChildren(result, actions);
@@ -291,6 +291,11 @@
         document.body.addEventListener('htmx:beforeSwap', function(evt) {
             var status = evt.detail.xhr.status;
             if (status >= 400 && status < 600) {
+                var folderError = document.getElementById('dir-create-error');
+                if (folderError && evt.detail.target.id === 'dir-browser-content' &&
+                    evt.detail.requestConfig.verb === 'post') {
+                    evt.detail.target = folderError;
+                }
                 evt.detail.shouldSwap = true;
                 evt.detail.isError = false;
             }
@@ -398,7 +403,6 @@
 
             var clone = mode === 'clone';
             var endpoint = clone ? '/api/clone-destinations' : '/api/browse';
-            var path = clone ? document.getElementById('vm-clone-location').value : '';
             var modal = document.createElement('div');
             modal.id = 'dir-browser-modal';
             modal.className = 'modal-overlay';
@@ -414,7 +418,6 @@
             document.body.appendChild(modal);
             modal.querySelector('.modal').focus();
 
-            if (path) endpoint += '?path=' + encodeURIComponent(path);
             htmx.ajax('GET', endpoint, {target: '#dir-browser-content', swap: 'innerHTML'});
         }
 

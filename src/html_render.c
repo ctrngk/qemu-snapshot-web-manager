@@ -250,7 +250,7 @@ char *render_vm_list(vm_info_t **vms, int count)
 }
 
 char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm,
-                             const char *clone_root, int browse)
+                             const char *clone_root)
 {
     char *display_name = html_escape(name);
     char *escaped_uuid = html_escape(uuid);
@@ -291,11 +291,9 @@ char *render_vm_storage_form(const char *name, const char *uuid, int deleting, i
             " value=\"%s\" placeholder=\"Automatic (based on the source VM)\""
             " aria-describedby=\"vm-clone-location-help\" readonly>", location);
         free(location);
-        if (browse)
-            sb_append(&sb,
-                "<button type=\"button\" class=\"btn btn-secondary\""
-                " onclick=\"openDirBrowser('clone')\">Browse…</button>");
         sb_append(&sb,
+            "<button type=\"button\" class=\"btn btn-secondary\""
+            " onclick=\"openDirBrowser('clone')\">Browse…</button>"
             "</div><p id=\"vm-clone-location-help\" class=\"form-hint\">"
             "Creates a folder with the new VM name.</p></div>");
         if (has_tpm)
@@ -779,19 +777,21 @@ char *render_add_shared_folder_form(const char *vm_name)
 /* ------------------------------------------------------------------ */
 
 char *render_directory_listing(const char *current_path, const char *const *entries, int count,
-                               const char *endpoint, int show_locations)
+                               const char *endpoint, int clone, int writable)
 {
     strbuf_t sb;
     sb_init(&sb, 4096);
 
     sb_append(&sb, "<div class=\"dir-browser\">\n");
-    if (show_locations)
+    if (clone && current_path)
         sb_appendf(&sb,
             "<button type=\"button\" class=\"btn btn-sm btn-ghost\" hx-get=\"%s\""
             " hx-target=\"#dir-browser-content\">Storage locations</button>", endpoint);
     char *esc_path = html_escape(current_path ? current_path : "Storage locations");
     sb_appendf(&sb, "    <div class=\"dir-current-path\">%s</div>\n", esc_path);
     sb_append(&sb, "    <div class=\"dir-list\">\n");
+    if (!current_path && count == 0)
+        sb_append(&sb, "<p class=\"placeholder\">Mount a writable volume to browse it here.</p>");
 
     for (int i = 0; i < count; i++) {
         int is_parent = str_eq(entries[i], "..");
@@ -822,8 +822,20 @@ char *render_directory_listing(const char *current_path, const char *const *entr
 
     sb_append(&sb, "    </div>\n");
 
+    if (writable)
+        sb_appendf(&sb,
+            "<details class=\"dir-create\"><summary>New Folder</summary>"
+            "<form hx-post=\"%s/folders\" hx-target=\"#dir-browser-content\""
+            " hx-headers='{\"X-QSWM-VM-Operation\":\"1\"}' hx-disabled-elt=\"find button\">"
+            "<input type=\"hidden\" name=\"path\" value=\"%s\">"
+            "<label for=\"dir-folder-name\">Folder name</label>"
+            "<div class=\"input-with-button\">"
+            "<input id=\"dir-folder-name\" class=\"form-input\" name=\"name\" required maxlength=\"255\">"
+            "<button type=\"submit\" class=\"btn btn-secondary\">Create</button></div>"
+            "<div id=\"dir-create-error\" role=\"alert\"></div></form></details>", endpoint, esc_path);
+
     sb_append(&sb, "    <div class=\"dir-actions\">\n");
-    if (current_path)
+    if (current_path && (!clone || writable))
         sb_appendf(&sb,
             "        <button type=\"button\" class=\"btn btn-primary\" data-path=\"%s\""
             " onclick=\"selectDirectory(this.dataset.path)\">Select This Folder</button>\n",

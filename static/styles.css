@@ -392,7 +392,7 @@ header {
 
 .vm-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
 }
@@ -400,9 +400,7 @@ header {
 .vm-name {
     font-weight: 500;
     font-size: 0.875rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
 }
@@ -887,6 +885,7 @@ button:disabled, .btn:disabled {
     max-width: 480px;
     max-height: 90vh;
     overflow-y: auto;
+    overflow-wrap: anywhere;
     animation: modal-in 0.2s ease;
 }
 
@@ -1251,6 +1250,19 @@ textarea.form-input {
     display: flex;
     gap: 8px;
     justify-content: flex-end;
+}
+
+.dir-create {
+    margin-bottom: 12px;
+    flex-shrink: 0;
+}
+
+.dir-create summary {
+    cursor: pointer;
+}
+
+.dir-create form {
+    margin-top: 8px;
 }
 
 /* ===== Responsive: Wide ≥1200px (default 3-col handled above) ===== */

@@ -3,12 +3,18 @@
 #include <string.h>
 #include <time.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef __linux__
+#include <mntent.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <limits.h>
+#include <unistd.h>
 
 #include <microhttpd.h>
 #include "libvirt_backend.h"
@@ -222,31 +228,153 @@ static enum MHD_Result vm_storage_message(struct MHD_Connection *conn, unsigned 
     return result;
 }
 
+typedef struct {
+    const char **entries;
+    int count;
+} directory_list_t;
+
+static int append_directory(directory_list_t *list, const char *path)
+{
+    char *copy = strdup(path);
+    const char **next = copy ? realloc(list->entries, (list->count + 1) * sizeof(*next)) : NULL;
+    if (!next) {
+        free(copy);
+        return -1;
+    }
+    list->entries = next;
+    list->entries[list->count++] = copy;
+    return 0;
+}
+
+static void free_directories(directory_list_t *list)
+{
+    for (int i = 0; i < list->count; i++)
+        free((char *)list->entries[i]);
+    free(list->entries);
+}
+
+static int path_under(const char *path, const char *root)
+{
+    size_t length = strlen(root);
+    return str_eq(root, "/") || (strncmp(path, root, length) == 0 &&
+           (path[length] == '/' || path[length] == '\0'));
+}
+
+static int writable_directory(const char *path)
+{
+    struct statvfs fs;
+    return statvfs(path, &fs) == 0 && !(fs.f_flag & ST_RDONLY) &&
+           faccessat(AT_FDCWD, path, W_OK | X_OK, AT_EACCESS) == 0;
+}
+
+#ifdef __linux__
+static int storage_mount(const struct mntent *entry)
+{
+    const char *path = entry->mnt_dir;
+    if (!path_under(path, "/run/media") && !path_under(path, "/media") && !path_under(path, "/mnt"))
+        return 0;
+    static const char *const types[] = {
+        "ntfs", "ntfs3", "fuseblk", "exfat", "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs"
+    };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        if (!str_eq(entry->mnt_type, types[i]))
+            continue;
+        /* systemd creates bind mounts for ReadWritePaths on the host filesystem. */
+        char parent[PATH_MAX + 3];
+        struct stat mount_stat, parent_stat;
+        int length = snprintf(parent, sizeof(parent), "%s/..", path);
+        return length > 0 && (size_t)length < sizeof(parent) &&
+               stat(path, &mount_stat) == 0 && stat(parent, &parent_stat) == 0 &&
+               mount_stat.st_dev != parent_stat.st_dev &&
+               hasmntopt(entry, "rw") && writable_directory(path);
+    }
+    return 0;
+}
+
+/* Read the service's live mount table so drives can appear and disappear. */
+static int mounted_clone_locations(const char *path, directory_list_t *locations)
+{
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    if (!mounts)
+        return 0;
+    int result = 0;
+    struct mntent entry;
+    char buffer[PATH_MAX * 4];
+    struct statx selected;
+    if (path && (statx(AT_FDCWD, path, 0, STATX_MNT_ID, &selected) < 0 ||
+                 !(selected.stx_mask & STATX_MNT_ID)))
+        goto done;
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer))) {
+        if (path && !path_under(path, entry.mnt_dir))
+            continue;
+        if (!storage_mount(&entry))
+            continue;
+        if (path) {
+            struct statx mount;
+            if (statx(AT_FDCWD, entry.mnt_dir, 0, STATX_MNT_ID, &mount) == 0 &&
+                (mount.stx_mask & STATX_MNT_ID) && mount.stx_mnt_id == selected.stx_mnt_id) {
+                result = 1;
+                break;
+            }
+        } else {
+            int duplicate = 0;
+            for (int i = 0; i < locations->count; i++)
+                if (str_eq(locations->entries[i], entry.mnt_dir))
+                    duplicate = 1;
+            if (!duplicate && append_directory(locations, entry.mnt_dir) < 0) {
+                result = -1;
+                break;
+            }
+        }
+    }
+done:
+    endmntent(mounts);
+    return result;
+}
+#else
+static int mounted_clone_locations(const char *path, directory_list_t *locations)
+{
+    (void)path;
+    (void)locations;
+    return 0;
+}
+#endif
+
 static int within_clone_location(const char *path)
 {
     for (size_t i = 0; i < clone_location_count; i++) {
         char root[PATH_MAX];
         if (!*clone_locations[i] || !realpath(clone_locations[i], root))
             continue;
-        size_t length = strlen(root);
-        if (str_eq(root, "/") || (strncmp(path, root, length) == 0 &&
-            (path[length] == '/' || path[length] == '\0')))
+        if (path_under(path, root))
             return 1;
     }
-    return 0;
+    return mounted_clone_locations(path, NULL);
 }
 
-static const char *clone_location(const char *choice, char resolved[PATH_MAX])
+static int open_clone_folder(const char *path, char resolved[PATH_MAX])
+{
+    if (!path || *path != '/' || !realpath(path, resolved))
+        return -1;
+    int fd = open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat opened, current;
+    if (fd >= 0 && within_clone_location(resolved) && writable_directory(resolved) &&
+        fstat(fd, &opened) == 0 && stat(resolved, &current) == 0 &&
+        opened.st_dev == current.st_dev && opened.st_ino == current.st_ino)
+        return fd;
+    if (fd >= 0)
+        close(fd);
+    return -1;
+}
+
+static const char *clone_location(const char *choice, char resolved[PATH_MAX], int *folder)
 {
     const char *path = choice ? choice : clone_locations[0];
     if (!*path && !*clone_locations[0])
         return "";
 
-    struct stat statbuf;
-    if (*path != '/' || !realpath(path, resolved) || !within_clone_location(resolved) ||
-        stat(resolved, &statbuf) < 0 || !S_ISDIR(statbuf.st_mode))
-        return NULL;
-    return resolved;
+    *folder = open_clone_folder(path, resolved);
+    return *folder < 0 ? NULL : resolved;
 }
 
 static void update_clone_progress(vm_clone_phase_t phase, uint64_t bytes_written)
@@ -306,8 +434,7 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
                     ? backend->vm_clone_has_tpm(vm, uuid) : 0;
         if (has_tpm < 0)
             return vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), NULL);
-        int browse = *clone_locations[0] || clone_location_count > 1;
-        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm, clone_locations[0], browse);
+        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm, clone_locations[0]);
         enum MHD_Result result = send_html(conn, MHD_HTTP_OK, html);
         free(html);
         return result;
@@ -323,7 +450,8 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
     char *tpm_choice = deleting ? NULL : form_value(body, "tpm");
     char *location_choice = deleting ? NULL : form_value(body, "clone_location");
     char resolved[PATH_MAX];
-    const char *location = deleting ? NULL : clone_location(location_choice, resolved);
+    int folder = -1;
+    const char *location = deleting ? NULL : clone_location(location_choice, resolved, &folder);
     vm_clone_tpm_t tpm = VM_CLONE_TPM_UNSPECIFIED;
     if (str_eq(tpm_choice, "new"))
         tpm = VM_CLONE_TPM_NEW;
@@ -339,7 +467,7 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Choose New TPM or No TPM.", NULL);
     } else if (!deleting && !location) {
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST,
-                                     "Choose an existing folder within a configured clone location.", NULL);
+                                     "Choose an existing folder within a configured clone location or writable mounted volume.", NULL);
     } else {
         char *directory = NULL;
         int rc = deleting ? backend->vm_delete(vm, uuid)
@@ -362,6 +490,8 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
     free(name);
     free(tpm_choice);
     free(location_choice);
+    if (folder >= 0)
+        close(folder);
     return result;
 }
 
@@ -1485,11 +1615,20 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
                                           const char *path, int clone)
 {
     const char *endpoint = clone ? "/api/clone-destinations" : "/api/browse";
-    size_t first_root = *clone_locations[0] ? 0 : 1;
-    int root_count = (int)(clone_location_count - first_root);
     if (clone && (!path || !*path)) {
-        char *html = render_directory_listing(NULL, clone_locations + first_root, root_count,
-                                               endpoint, 0);
+        directory_list_t locations = {0};
+        int failed = 0;
+        for (size_t i = 0; i < clone_location_count && !failed; i++) {
+            if (*clone_locations[i])
+                failed = append_directory(&locations, clone_locations[i]) < 0;
+        }
+        if (!failed)
+            failed = mounted_clone_locations(NULL, &locations) < 0;
+        char *html = failed ? NULL : render_directory_listing(NULL, locations.entries,
+                          locations.count, endpoint, clone, 0);
+        free_directories(&locations);
+        if (!html)
+            return vm_storage_message(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Cannot list storage locations.", NULL);
         enum MHD_Result ret = send_html(conn, MHD_HTTP_OK, html);
         free(html);
         return ret;
@@ -1537,8 +1676,7 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
                       within_clone_location(parent);
     }
 
-    const char **entries = NULL;
-    int count = 0;
+    directory_list_t entries = {0};
     int allocation_failed = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
@@ -1550,42 +1688,77 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
             !S_ISDIR(st.st_mode))
             continue;
 
-        char *name = strdup(ent->d_name);
-        const char **next = name ? realloc(entries, (count + 1) * sizeof(*entries)) : NULL;
-        if (!next) {
-            free(name);
+        if (append_directory(&entries, ent->d_name) < 0) {
             allocation_failed = 1;
             break;
         }
-        entries = next;
-        entries[count++] = name;
     }
     closedir(dir);
 
     /* Sort alphabetically (with ".." always first) */
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
-            int i_is_parent = strcmp(entries[i], "..") == 0;
-            int j_is_parent = strcmp(entries[j], "..") == 0;
-            if (j_is_parent || (!i_is_parent && strcmp(entries[i], entries[j]) > 0)) {
-                const char *tmp = entries[i];
-                entries[i] = entries[j];
-                entries[j] = tmp;
+    for (int i = 0; i < entries.count - 1; i++) {
+        for (int j = i + 1; j < entries.count; j++) {
+            int i_is_parent = str_eq(entries.entries[i], "..");
+            int j_is_parent = str_eq(entries.entries[j], "..");
+            if (j_is_parent || (!i_is_parent && strcmp(entries.entries[i], entries.entries[j]) > 0)) {
+                const char *tmp = entries.entries[i];
+                entries.entries[i] = entries.entries[j];
+                entries.entries[j] = tmp;
             }
         }
     }
 
     char *html = allocation_failed ? NULL
-               : render_directory_listing(resolved, entries, count, endpoint, clone && root_count > 1);
-
-    for (int i = 0; i < count; i++) free((char *)entries[i]);
-    free(entries);
+               : render_directory_listing(resolved, entries.entries, entries.count,
+                                          endpoint, clone, clone && writable_directory(resolved));
+    free_directories(&entries);
 
     if (!html)
         return vm_storage_message(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Cannot list folders.", NULL);
     enum MHD_Result ret = send_html(conn, MHD_HTTP_OK, html);
     free(html);
     return ret;
+}
+
+static enum MHD_Result create_clone_folder(struct MHD_Connection *conn, const char *body)
+{
+    const char *header = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "X-QSWM-VM-Operation");
+    if (!str_eq(header, "1"))
+        return vm_storage_message(conn, MHD_HTTP_FORBIDDEN, "Missing VM operation header", NULL);
+
+    char *name = form_value(body, "name");
+    if (!name || !*name || name[0] == '.' || strchr(name, '/') || strlen(name) > NAME_MAX) {
+        free(name);
+        return vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Enter a visible folder name without slashes.", NULL);
+    }
+    char *parent = form_value(body, "path");
+    char resolved[PATH_MAX];
+    int fd = open_clone_folder(parent, resolved);
+    free(parent);
+    if (fd < 0) {
+        free(name);
+        return vm_storage_message(conn, MHD_HTTP_FORBIDDEN, "Choose an existing writable clone location.", NULL);
+    }
+    char *path = str_fmt("%s%s%s", resolved, str_eq(resolved, "/") ? "" : "/", name);
+    int rc = -1;
+    int error = ENAMETOOLONG;
+    if (path && strlen(path) < PATH_MAX) {
+        rc = mkdirat(fd, name, 0777);
+        error = errno;
+    }
+    close(fd);
+    free(name);
+    enum MHD_Result result;
+    if (rc == 0) {
+        result = handle_browse_dir(conn, path, 1);
+    } else {
+        char *message = str_fmt("Cannot create folder: %s.", strerror(error));
+        result = vm_storage_message(conn, error == EEXIST ? MHD_HTTP_CONFLICT : MHD_HTTP_BAD_REQUEST,
+                                    message ? message : "Cannot create folder.", NULL);
+        free(message);
+    }
+    free(path);
+    return result;
 }
 
 static enum MHD_Result dispatch_locked(struct MHD_Connection *connection,
@@ -1629,6 +1802,11 @@ static enum MHD_Result dispatch_locked(struct MHD_Connection *connection,
     enum MHD_Result result;
 
     int clone_browser = str_eq(seg1, "clone-destinations");
+    if (clone_browser && is_post && str_eq(seg2, "folders") && !seg3) {
+        request_context_t *ctx = *con_cls;
+        result = create_clone_folder(connection, ctx ? ctx->body : NULL);
+        goto cleanup;
+    }
     if (str_eq(method, "GET") && (clone_browser || str_eq(seg1, "browse"))) {
         const char *browse_path = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "path");
         result = handle_browse_dir(connection, browse_path, clone_browser);

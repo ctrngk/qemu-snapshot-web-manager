@@ -372,6 +372,23 @@ test "$(rg -c 'Parent folder|>outside<' "$scratch/folders" || true)" = ""
 curl -fsS -G --data-urlencode "path=$nested" "$url/api/clone-destinations" >"$scratch/folders"
 rg -Fq 'Parent folder' "$scratch/folders"
 rg -Fq 'QA&#39;s guests' "$scratch/folders"
+rg -Fq 'New Folder' "$scratch/folders"
+folder_endpoint="$url/api/clone-destinations/folders"
+new_folder='Clones & exports'
+folder_request() {
+    curl -sS -o "$scratch/folder-response" -w '%{http_code}' \
+        --data-urlencode "path=$1" --data-urlencode "name=$2" "${@:3}" "$folder_endpoint"
+}
+folder_header='X-QSWM-VM-Operation: 1'
+test "$(folder_request "$nested" "$new_folder")" = 403
+test "$(folder_request "$alternate/outside" "$new_folder" -H "$folder_header")" = 403
+test "$(folder_request "$nested" '../escape' -H "$folder_header")" = 400
+test "$(folder_request "$nested" "$new_folder" -H "$folder_header")" = 200
+test -d "$nested/$new_folder"
+rg -Fq 'Clones &amp; exports' "$scratch/folder-response"
+test "$(folder_request "$nested" "$new_folder" -H "$folder_header")" = 409
+test ! -e "$outside/$new_folder"
+test ! -e "$alternate/escape"
 test "$(curl -sS -o /dev/null -w '%{http_code}' -G --data-urlencode "path=$outside" \
     "$url/api/clone-destinations")" = 403
 test "$(curl -sS -o /dev/null -w '%{http_code}' -G --data-urlencode "path=$alternate/outside" \
@@ -433,11 +450,11 @@ test "$(cat "$clone_dir/snapshots/current")" = outside-folder
 touch "$clone_dir/snapshots/keep-user-file.xml"
 operation 200 win-test-copy delete confirm_name win-test-copy
 test "$(find "$clone_dir" -type f -printf '%P\n')" = snapshots/keep-user-file.xml
-operation 200 win-test clone new_name alternate-copy --data-urlencode "clone_location=$nested"
-rg -Fq "$images/alternate &amp; archive/QA&#39;s guests/alternate-copy" "$scratch/response"
-test -s "$nested/alternate-copy/alternate-copy.xml"
-test "$(cat "$nested/alternate-copy/snapshots/current")" = outside-folder
+operation 200 win-test clone new_name alternate-copy --data-urlencode "clone_location=$nested/$new_folder"
+rg -Fq "$images/alternate &amp; archive/QA&#39;s guests/Clones &amp; exports/alternate-copy" "$scratch/response"
+test -s "$nested/$new_folder/alternate-copy/alternate-copy.xml"
+test "$(cat "$nested/$new_folder/alternate-copy/snapshots/current")" = outside-folder
 test ! -e "$images/vms/alternate-copy"
 operation 200 alternate-copy delete confirm_name alternate-copy
-test ! -e "$nested/alternate-copy"
+test ! -e "$nested/$new_folder/alternate-copy"
 printf 'VM storage integration passed.\n'
