@@ -1225,10 +1225,16 @@ textarea.form-input {
 }
 
 .dir-entry {
+    display: block;
+    width: 100%;
     padding: 8px 12px;
     cursor: pointer;
+    background: transparent;
+    border: 0;
     border-bottom: 1px solid var(--border-subtle);
+    font-family: inherit;
     font-size: 0.85rem;
+    text-align: left;
     transition: background-color 0.15s;
     color: var(--text-primary);
 }

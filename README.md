@@ -137,7 +137,8 @@ Disables systemd units and removes all installed files. Config files in `/etc/qs
 | `--port`, `-p` | `9091` | HTTP listen port |
 | `--static-dir`, `-s` | `./static` | Path to static assets directory |
 | `--uri`, `-u` | `qemu:///system` | Libvirt connection URI |
-| `--clone-root` | Automatic | Parent directory for all new VM clones |
+| `--clone-root` | Automatic | Default parent directory for VM clones |
+| `--clone-location` | — | Add another folder to the clone location browser. Repeat for each additional folder. |
 | `--help`, `-h` | — | Show usage information |
 
 ### Web UI overview
@@ -157,7 +158,7 @@ The interface uses a three-panel layout:
 
 ### Clone or delete a VM
 
-Shut down the VM, then use **Clone VM** or **Delete VM** on its row in the left panel. Enter a new name for a clone. If the source uses a TPM, choose **New TPM** or **No TPM**. To delete a VM and its owned disks, type its existing name to confirm.
+Shut down the VM, then use **Clone VM** or **Delete VM** on its row in the left panel. Enter a new name and use **Browse** to choose where to save the clone. If the source uses a TPM, choose **New TPM** or **No TPM**. To delete a VM and its owned disks, type its existing name to confirm.
 
 These actions are built into qswm for local libvirt VMs with file-backed raw or qcow2 disks. The same workflow applies on ZFS, ext4, and Btrfs. See the [VM storage guide](docs/user-guide.md#cloning-a-vm) for supported storage, snapshot behavior, and systemd permissions for disks on a custom mount.
 
@@ -183,7 +184,7 @@ dirty_state_path = /var/lib/qswm/dirty-state.json
 EOF
 ```
 
-Files are read in alphabetical order; later files override earlier ones. CLI arguments override config files.
+Files are read in alphabetical order. Later files and CLI arguments override earlier settings. Each `clone_location` entry and `--clone-location` argument adds a folder to the clone location browser.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -192,7 +193,8 @@ Files are read in alphabetical order; later files override earlier ones. CLI arg
 | `uri` | `qemu:///system` | Libvirt connection URI |
 | `static_dir` | `/usr/local/share/qswm/static` | Path to static assets |
 | `dirty_state_path` | `/var/lib/qswm/dirty-state.json` | Path to persisted current-state dirty/clean metadata |
-| `clone_root` | Automatic | Absolute path to an existing directory for all new VM clone folders |
+| `clone_root` | Automatic | Absolute path to the default parent directory for VM clones |
+| `clone_location` | — | Absolute path to another folder whose subfolders can be browsed. Add one entry per folder. |
 
 ## Architecture
 

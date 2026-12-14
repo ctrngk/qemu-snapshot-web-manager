@@ -57,6 +57,8 @@ typedef struct {
     char *directory;
     json_t *macs;
     char uuid[VIR_UUID_STRING_BUFLEN];
+    vm_clone_progress_fn progress;
+    uint64_t bytes_written;
     char *error;
     size_t error_size;
 } storage_t;
@@ -793,9 +795,10 @@ static int assign_destinations(storage_t *storage, const char *source_name,
         parent = parent_directory(source_directory);
     else
         parent = parent_directory(storage->images[storage->first_disk].source);
-    if (!parent && *clone_root)
-        return fail(storage, "Cannot resolve the configured clone root %s: %s",
-                    clone_root, strerror(errno));
+    if (*clone_root && !str_eq(parent, clone_root)) {
+        free(parent);
+        return fail(storage, "The selected clone location changed. Choose the folder again.");
+    }
     storage->directory = parent ? str_fmt("%s%s%s", parent, str_eq(parent, "/") ? "" : "/", name)
                                 : NULL;
     free(parent);
@@ -811,7 +814,7 @@ static int assign_destinations(storage_t *storage, const char *source_name,
     return 0;
 }
 
-static int copy_contents(int from, int to, off_t size)
+static int copy_contents(storage_t *storage, int from, int to, off_t size)
 {
 #ifdef FICLONE
     if (ioctl(to, FICLONE, from) == 0)
@@ -855,6 +858,9 @@ static int copy_contents(int from, int to, off_t size)
                 }
                 written += n;
             }
+            storage->bytes_written += (uint64_t)count;
+            if (storage->progress)
+                storage->progress(VM_CLONE_COPYING, storage->bytes_written);
         }
         offset += count;
     }
@@ -887,11 +893,18 @@ static int copy_image(storage_t *storage, image_t *image)
         goto done;
     }
     image->created = true;
-    if (copy_contents(from, to, stat.st_size) < 0 ||
-        apply_permissions(to, &stat) < 0 || fsync(to) < 0) {
+    if (storage->progress)
+        storage->progress(VM_CLONE_COPYING, storage->bytes_written);
+    if (copy_contents(storage, from, to, stat.st_size) < 0 ||
+        apply_permissions(to, &stat) < 0) {
         rc = fail(storage, "Cannot copy %s: %s", image->source, strerror(errno));
-    } else if (fstat(from, &stat) < 0 || !unchanged(&stat, &image->stat)) {
-        rc = fail(storage, "Source storage changed during the clone: %s", image->source);
+    } else {
+        if (storage->progress)
+            storage->progress(VM_CLONE_SYNCING, storage->bytes_written);
+        if (fsync(to) < 0)
+            rc = fail(storage, "Cannot sync %s: %s", image->destination, strerror(errno));
+        else if (fstat(from, &stat) < 0 || !unchanged(&stat, &image->stat))
+            rc = fail(storage, "Source storage changed during the clone: %s", image->source);
     }
     if (close(to) < 0 && rc == 0)
         rc = fail(storage, "Cannot close %s: %s", image->destination, strerror(errno));
@@ -1277,11 +1290,12 @@ static int define_snapshots(storage_t *storage, virDomainPtr clone)
 }
 
 int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
-                     const char *clone_root, char **directory, char *error, size_t size)
+                     const char *clone_root, char **directory, vm_clone_progress_fn progress,
+                     char *error, size_t size)
 {
     storage_t storage = {
         .connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
-        .error = error, .error_size = size
+        .progress = progress, .error = error, .error_size = size
     };
     virDomainPtr clone = NULL;
     char *source_directory = NULL;
@@ -1325,6 +1339,8 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
     for (size_t i = 0; i < storage.count; i++)
         if (!storage.images[i].missing && copy_image(&storage, &storage.images[i]) < 0)
             goto done;
+    if (progress)
+        progress(VM_CLONE_FINALIZING, storage.bytes_written);
     for (size_t i = 0; i < storage.count; i++)
         if (relink_backing(&storage, &storage.images[i]) < 0)
             goto done;

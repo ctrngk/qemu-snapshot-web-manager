@@ -22,12 +22,6 @@
 
 static virConnectPtr conn = NULL;
 static pthread_mutex_t conn_mutex = PTHREAD_MUTEX_INITIALIZER;
-static const char *clone_root = "";
-
-void libvirt_backend_set_clone_root(const char *path)
-{
-    clone_root = path;
-}
 
 /* Thread-local buffer for passing libvirt error details to route handlers */
 static _Thread_local char lv_last_error[1024] = "";
@@ -2833,12 +2827,13 @@ static int lv_clone_has_tpm(const char *name, const char *uuid)
 }
 
 static int lv_clone_vm(const char *name, const char *uuid, const char *new_name,
-                       vm_clone_tpm_t tpm, char **directory)
+                       vm_clone_tpm_t tpm, const char *location, char **directory,
+                       vm_clone_progress_fn progress)
 {
     virDomainPtr dom = lv_lookup_storage_domain(name, uuid);
     if (!dom)
         return -1;
-    int rc = lv_storage_clone(dom, new_name, tpm, clone_root, directory,
+    int rc = lv_storage_clone(dom, new_name, tpm, location, directory, progress,
                               lv_last_error, sizeof(lv_last_error));
     virDomainFree(dom);
     return rc;

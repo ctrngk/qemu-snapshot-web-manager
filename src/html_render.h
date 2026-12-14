@@ -10,7 +10,8 @@ char *html_escape(const char *raw);
  * Each item triggers selectVm(name) on click and loads snapshot tree.
  * Returns malloc'd HTML string. */
 char *render_vm_list(vm_info_t **vms, int count);
-char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm);
+char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm,
+                             const char *clone_root, int browse);
 
 /* Render snapshot detail panel for a selected snapshot.
  * Includes revert/delete/merge action buttons with HTMX attributes.
@@ -43,7 +44,8 @@ char *render_error_html(const char *html_message);
 
 /* Render a directory browser listing for the browse modal.
  * Returns malloc'd HTML string. */
-char *render_directory_listing(const char *current_path, char **entries, int count);
+char *render_directory_listing(const char *current_path, const char *const *entries, int count,
+                               const char *endpoint, int show_locations);
 
 /* Render orphan snapshot warning banner.
  * Shows count and names of orphaned snapshots with a cleanup button.

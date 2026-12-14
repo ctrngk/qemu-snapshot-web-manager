@@ -6,9 +6,6 @@
 /* Get the libvirt backend vtable. */
 vm_backend_t *libvirt_backend_get(void);
 
-/* Set before serving requests. The path must remain valid for the server lifetime. */
-void libvirt_backend_set_clone_root(const char *path);
-
 /* Get the last libvirt error message (thread-local). */
 const char *lv_get_last_error(void);
 

@@ -1,6 +1,7 @@
 #ifndef VM_BACKEND_H
 #define VM_BACKEND_H
 
+#include <stdint.h>
 #include "snapshot.h"
 
 /* ─── VM state enum ─── */
@@ -47,6 +48,15 @@ typedef enum {
     VM_CLONE_TPM_NONE
 } vm_clone_tpm_t;
 
+typedef enum {
+    VM_CLONE_PREPARING,
+    VM_CLONE_COPYING,
+    VM_CLONE_SYNCING,
+    VM_CLONE_FINALIZING
+} vm_clone_phase_t;
+
+typedef void (*vm_clone_progress_fn)(vm_clone_phase_t phase, uint64_t bytes_written);
+
 /* ─── Backend vtable ─── */
 typedef struct vm_backend {
     const char *name;   /* "libvirt" or "utm" */
@@ -68,7 +78,8 @@ typedef struct vm_backend {
     int  (*vm_clone_has_tpm)(const char *vm_name, const char *uuid);
     /* On success, the caller owns the returned directory path. */
     int  (*vm_clone)(const char *vm_name, const char *uuid, const char *new_name,
-                     vm_clone_tpm_t tpm, char **directory);
+                     vm_clone_tpm_t tpm, const char *location, char **directory,
+                     vm_clone_progress_fn progress);
     int  (*vm_delete)(const char *vm_name, const char *uuid);
 
     /* Snapshot operations */

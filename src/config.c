@@ -17,6 +17,22 @@ void config_defaults(qswm_config_t *cfg)
     snprintf(cfg->dirty_state_path, sizeof(cfg->dirty_state_path),
              DIRTY_STATE_DEFAULT_PATH);
     cfg->clone_root[0] = '\0';
+    cfg->clone_location_count = 0;
+}
+
+int config_add_clone_location(qswm_config_t *cfg, const char *path)
+{
+    size_t length = strlen(path);
+    if (path[0] != '/' || length >= sizeof(cfg->clone_locations[0]))
+        return -1;
+    for (size_t i = 0; i < cfg->clone_location_count; i++)
+        if (str_eq(cfg->clone_locations[i], path))
+            return 0;
+    if (cfg->clone_location_count == MAX_CLONE_LOCATIONS)
+        return -1;
+
+    memcpy(cfg->clone_locations[cfg->clone_location_count++], path, length + 1);
+    return 0;
 }
 
 void config_parse_line(qswm_config_t *cfg, const char *key, const char *value)
@@ -34,19 +50,25 @@ void config_parse_line(qswm_config_t *cfg, const char *key, const char *value)
                  "%s", value);
     else if (strcmp(key, "clone_root") == 0)
         snprintf(cfg->clone_root, sizeof(cfg->clone_root), "%s", value);
+    else if (strcmp(key, "clone_location") == 0 && config_add_clone_location(cfg, value) < 0)
+        log_msg(LOG_WARN, "Invalid or excess clone location: %s", value);
     /* unknown keys silently ignored */
 }
 
 void config_parse_buffer(qswm_config_t *cfg, const char *buf)
 {
     const char *p = buf;
-    char line[512];
+    char line[1024];
 
     while (*p) {
         /* read one line */
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        if (len >= sizeof(line)) {
+            log_msg(LOG_WARN, "Skipping an oversized configuration line");
+            p = eol ? eol + 1 : p + len;
+            continue;
+        }
         memcpy(line, p, len);
         line[len] = '\0';
         p = eol ? eol + 1 : p + len;

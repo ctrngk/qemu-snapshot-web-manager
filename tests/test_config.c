@@ -26,6 +26,7 @@ static void test_defaults(void)
     assert(strcmp(cfg.static_dir, "/usr/local/share/qswm/static") == 0);
     assert(strcmp(cfg.dirty_state_path, "/var/lib/qswm/dirty-state.json") == 0);
     assert(cfg.clone_root[0] == '\0');
+    assert(cfg.clone_location_count == 0);
 }
 
 /* Test 2: parse a single config line */
@@ -56,13 +57,19 @@ static void test_parse_buffer(void)
         "\n"
         "uri = qemu+ssh://host/system\n"
         "dirty_state_path = /tmp/qswm/dirty-state.json\n"
-        "clone_root = /vmpool/vms\n";
+        "clone_root = /vmpool/vms\n"
+        "clone_location = /mnt/VM Archive\n"
+        "clone_location = /mnt/secondary\n"
+        "clone_location = /mnt/VM Archive\n";
     config_parse_buffer(&cfg, buf);
     assert(cfg.port == 7777);
     assert(cfg.idle_timeout == 120);
     assert(strcmp(cfg.uri, "qemu+ssh://host/system") == 0);
     assert(strcmp(cfg.dirty_state_path, "/tmp/qswm/dirty-state.json") == 0);
     assert(strcmp(cfg.clone_root, "/vmpool/vms") == 0);
+    assert(cfg.clone_location_count == 2);
+    assert(strcmp(cfg.clone_locations[0], "/mnt/VM Archive") == 0);
+    assert(strcmp(cfg.clone_locations[1], "/mnt/secondary") == 0);
     /* static_dir unchanged */
     assert(strcmp(cfg.static_dir, "/usr/local/share/qswm/static") == 0);
 }

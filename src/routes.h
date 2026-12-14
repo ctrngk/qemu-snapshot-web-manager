@@ -1,7 +1,11 @@
 #ifndef ROUTES_H
 #define ROUTES_H
 
+#include <stddef.h>
 #include <microhttpd.h>
+
+/* Set clone destinations before starting the server. The first is the default. */
+void routes_set_clone_locations(const char *const *locations, size_t count);
 
 /* Initialize routes (called once at startup). */
 void routes_init(void);

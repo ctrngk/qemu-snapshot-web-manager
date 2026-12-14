@@ -338,6 +338,11 @@ fi
 kill "$server_pid"
 wait "$server_pid"
 mkdir "$images/vms" "$images/vms/windows-folder"
+alternate="$images/alternate & archive"
+nested="$alternate/QA's guests"
+outside="$images/vms-extra"
+mkdir -p "$nested" "$outside"
+ln -s "$outside" "$alternate/outside"
 windows_dir="$images/vms/windows-folder"
 windows_disk="$windows_dir/windows.qcow2"
 chmod 0750 "$windows_dir"
@@ -353,7 +358,29 @@ vir snapshot-dumpxml win-test outside-folder >"$windows_dir/snapshots/outside-fo
 vir snapshot-current win-test --name >"$windows_dir/snapshots/current"
 chmod 0640 "$windows_dir/win-test.xml" "$windows_dir/snapshots/inside & image.xml"
 chmod 0660 "$windows_dir/snapshots/outside-folder.xml" "$windows_dir/snapshots/current"
-start_server --clone-root "$images/vms/"
+start_server --clone-root "$images/vms/" --clone-location "$alternate"
+clone_form win-test >"$scratch/form"
+rg -Fq 'name="clone_location"' "$scratch/form"
+rg -Fq "value=\"$images/vms/\"" "$scratch/form"
+rg -Fq "openDirBrowser('clone')" "$scratch/form"
+curl -fsS "$url/api/clone-destinations" >"$scratch/locations"
+rg -Fq "$images/vms/" "$scratch/locations"
+rg -Fq "$images/alternate &amp; archive" "$scratch/locations"
+curl -fsS -G --data-urlencode "path=$alternate" "$url/api/clone-destinations" >"$scratch/folders"
+rg -Fq 'QA&#39;s guests' "$scratch/folders"
+test "$(rg -c 'Parent folder|>outside<' "$scratch/folders" || true)" = ""
+curl -fsS -G --data-urlencode "path=$nested" "$url/api/clone-destinations" >"$scratch/folders"
+rg -Fq 'Parent folder' "$scratch/folders"
+rg -Fq 'QA&#39;s guests' "$scratch/folders"
+test "$(curl -sS -o /dev/null -w '%{http_code}' -G --data-urlencode "path=$outside" \
+    "$url/api/clone-destinations")" = 403
+test "$(curl -sS -o /dev/null -w '%{http_code}' -G --data-urlencode "path=$alternate/outside" \
+    "$url/api/clone-destinations")" = 403
+operation 400 win-test clone new_name wrong-location --data-urlencode "clone_location=$images"
+rg -Fq 'Choose an existing folder within a configured clone location' "$scratch/response"
+operation 400 win-test clone new_name wrong-location --data-urlencode "clone_location=$alternate/outside"
+test ! -e "$images/wrong-location"
+test ! -e "$outside/wrong-location"
 operation 200 win-test clone new_name win-test-copy
 clone_dir="$images/vms/win-test-copy"
 for entry in . snapshots 'snapshots/inside & image.xml' snapshots/outside-folder.xml snapshots/current; do
@@ -406,4 +433,11 @@ test "$(cat "$clone_dir/snapshots/current")" = outside-folder
 touch "$clone_dir/snapshots/keep-user-file.xml"
 operation 200 win-test-copy delete confirm_name win-test-copy
 test "$(find "$clone_dir" -type f -printf '%P\n')" = snapshots/keep-user-file.xml
+operation 200 win-test clone new_name alternate-copy --data-urlencode "clone_location=$nested"
+rg -Fq "$images/alternate &amp; archive/QA&#39;s guests/alternate-copy" "$scratch/response"
+test -s "$nested/alternate-copy/alternate-copy.xml"
+test "$(cat "$nested/alternate-copy/snapshots/current")" = outside-folder
+test ! -e "$images/vms/alternate-copy"
+operation 200 alternate-copy delete confirm_name alternate-copy
+test ! -e "$nested/alternate-copy"
 printf 'VM storage integration passed.\n'

@@ -18,6 +18,7 @@ static const char        *g_libvirt_uri;
 static int                g_socket_activated;
 
 static atomic_long last_request_time;
+static atomic_uint active_api_requests;
 
 static void touch_activity(void)
 {
@@ -26,6 +27,8 @@ static void touch_activity(void)
 
 long server_idle_seconds(void)
 {
+    if (atomic_load(&active_api_requests) != 0)
+        return 0;
     long last = atomic_load(&last_request_time);
     if (last == 0) return 0;
     return (long)time(NULL) - last;
@@ -166,8 +169,6 @@ request_handler(void *cls,
     (void)cls;
     (void)version;
 
-    touch_activity();
-
     log_msg(LOG_DEBUG, "%s %s", method, url);
 
     /* API routes */
@@ -183,13 +184,20 @@ request_handler(void *cls,
             return ret;
         }
         if (str_eq(method, "GET") && str_eq(url, "/api/ping")) {
+            touch_activity();
             return send_response(connection, MHD_HTTP_OK,
                                  "text/plain", "pong");
         }
-        return route_dispatch(connection, url, method,
-                              upload_data, upload_data_size, con_cls);
+        atomic_fetch_add(&active_api_requests, 1);
+        touch_activity();
+        enum MHD_Result result = route_dispatch(connection, url, method,
+                                                upload_data, upload_data_size, con_cls);
+        touch_activity();
+        atomic_fetch_sub(&active_api_requests, 1);
+        return result;
     }
 
+    touch_activity();
     /* First call for non-API requests — just mark and return */
     if (*con_cls == NULL) {
         *con_cls = (void *)1;
@@ -222,6 +230,7 @@ int server_start(int port, const char *static_dir, const char *libvirt_uri)
         (uint16_t)port,
         NULL, NULL,             /* accept policy callback */
         &request_handler, NULL, /* access handler + extra arg */
+        MHD_OPTION_THREAD_POOL_SIZE, 4u,
         MHD_OPTION_NOTIFY_COMPLETED, &route_request_completed, NULL,
         MHD_OPTION_END);
 
@@ -262,6 +271,7 @@ int server_start_fd(int fd, const char *static_dir, const char *libvirt_uri)
         0,                               /* port ignored when using LISTEN_SOCKET */
         NULL, NULL,
         &request_handler, NULL,
+        MHD_OPTION_THREAD_POOL_SIZE, 4u,
         MHD_OPTION_LISTEN_SOCKET, (MHD_socket)fd,
         MHD_OPTION_NOTIFY_COMPLETED, &route_request_completed, NULL,
         MHD_OPTION_END);

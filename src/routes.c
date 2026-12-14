@@ -3,6 +3,10 @@
 #include <string.h>
 #include <time.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <limits.h>
 
@@ -15,6 +19,23 @@
 #include "vm_backend.h"
 #include "dirty_state.h"
 #include "html_render.h"
+
+static const char *const automatic_clone_locations[] = {""};
+static const char *const *clone_locations = automatic_clone_locations;
+static size_t clone_location_count = 1;
+
+/* Keep API state serialized while a clone copies its storage on another worker. */
+static pthread_mutex_t routes_lock = PTHREAD_MUTEX_INITIALIZER;
+static const char *active_clone_source;
+static const char *active_clone_name;
+static atomic_int clone_phase;
+static _Atomic uint64_t clone_bytes_written;
+
+void routes_set_clone_locations(const char *const *locations, size_t count)
+{
+    clone_locations = locations;
+    clone_location_count = count;
+}
 
 /* ------------------------------------------------------------------ */
 /*  request context for POST body accumulation                        */
@@ -201,6 +222,75 @@ static enum MHD_Result vm_storage_message(struct MHD_Connection *conn, unsigned 
     return result;
 }
 
+static int within_clone_location(const char *path)
+{
+    for (size_t i = 0; i < clone_location_count; i++) {
+        char root[PATH_MAX];
+        if (!*clone_locations[i] || !realpath(clone_locations[i], root))
+            continue;
+        size_t length = strlen(root);
+        if (str_eq(root, "/") || (strncmp(path, root, length) == 0 &&
+            (path[length] == '/' || path[length] == '\0')))
+            return 1;
+    }
+    return 0;
+}
+
+static const char *clone_location(const char *choice, char resolved[PATH_MAX])
+{
+    const char *path = choice ? choice : clone_locations[0];
+    if (!*path && !*clone_locations[0])
+        return "";
+
+    struct stat statbuf;
+    if (*path != '/' || !realpath(path, resolved) || !within_clone_location(resolved) ||
+        stat(resolved, &statbuf) < 0 || !S_ISDIR(statbuf.st_mode))
+        return NULL;
+    return resolved;
+}
+
+static void update_clone_progress(vm_clone_phase_t phase, uint64_t bytes_written)
+{
+    atomic_store(&clone_bytes_written, bytes_written);
+    atomic_store(&clone_phase, phase);
+}
+
+static int run_clone(vm_backend_t *backend, const char *vm, const char *uuid, const char *name,
+                     vm_clone_tpm_t tpm, const char *location, char **directory)
+{
+    active_clone_source = vm;
+    active_clone_name = name;
+    update_clone_progress(VM_CLONE_PREPARING, 0);
+    pthread_mutex_unlock(&routes_lock);
+
+    int rc = backend->vm_clone(vm, uuid, name, tpm, location, directory, update_clone_progress);
+
+    pthread_mutex_lock(&routes_lock);
+    active_clone_source = NULL;
+    active_clone_name = NULL;
+    return rc;
+}
+
+static enum MHD_Result handle_clone_progress(struct MHD_Connection *conn, const char *vm)
+{
+    const char *name = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "name");
+    if (!active_clone_source || !str_eq(vm, active_clone_source) || !str_eq(name, active_clone_name))
+        return send_json(conn, MHD_HTTP_OK, "{}");
+
+    int phase = atomic_load(&clone_phase);
+    const char *stage = "preparing";
+    if (phase == VM_CLONE_COPYING)
+        stage = "copying";
+    else if (phase == VM_CLONE_SYNCING)
+        stage = "syncing";
+    else if (phase == VM_CLONE_FINALIZING)
+        stage = "finalizing";
+    uint64_t bytes_written = atomic_load(&clone_bytes_written);
+    char json[96];
+    snprintf(json, sizeof(json), "{\"stage\":\"%s\",\"bytesWritten\":%" PRIu64 "}", stage, bytes_written);
+    return send_json(conn, MHD_HTTP_OK, json);
+}
+
 static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char *vm,
                                          int deleting, int show_form, const char *body)
 {
@@ -216,7 +306,8 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
                     ? backend->vm_clone_has_tpm(vm, uuid) : 0;
         if (has_tpm < 0)
             return vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), NULL);
-        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm);
+        int browse = *clone_locations[0] || clone_location_count > 1;
+        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm, clone_locations[0], browse);
         enum MHD_Result result = send_html(conn, MHD_HTTP_OK, html);
         free(html);
         return result;
@@ -230,6 +321,9 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
     char *uuid = form_value(body, "uuid");
     char *name = form_value(body, deleting ? "confirm_name" : "new_name");
     char *tpm_choice = deleting ? NULL : form_value(body, "tpm");
+    char *location_choice = deleting ? NULL : form_value(body, "clone_location");
+    char resolved[PATH_MAX];
+    const char *location = deleting ? NULL : clone_location(location_choice, resolved);
     vm_clone_tpm_t tpm = VM_CLONE_TPM_UNSPECIFIED;
     if (str_eq(tpm_choice, "new"))
         tpm = VM_CLONE_TPM_NEW;
@@ -243,10 +337,13 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
                      : "Enter a name for the new VM.", NULL);
     } else if (tpm_choice && tpm == VM_CLONE_TPM_UNSPECIFIED) {
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Choose New TPM or No TPM.", NULL);
+    } else if (!deleting && !location) {
+        result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST,
+                                     "Choose an existing folder within a configured clone location.", NULL);
     } else {
         char *directory = NULL;
         int rc = deleting ? backend->vm_delete(vm, uuid)
-                          : backend->vm_clone(vm, uuid, name, tpm, &directory);
+                          : run_clone(backend, vm, uuid, name, tpm, location, &directory);
         if (rc != 0) {
             result = vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), "vmStateChanged");
         } else {
@@ -264,6 +361,7 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
     free(uuid);
     free(name);
     free(tpm_choice);
+    free(location_choice);
     return result;
 }
 
@@ -1384,14 +1482,27 @@ static enum MHD_Result handle_automount_setup(struct MHD_Connection *conn,
 /* ------------------------------------------------------------------ */
 
 static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
-                                          const char *path)
+                                          const char *path, int clone)
 {
+    const char *endpoint = clone ? "/api/clone-destinations" : "/api/browse";
+    size_t first_root = *clone_locations[0] ? 0 : 1;
+    int root_count = (int)(clone_location_count - first_root);
+    if (clone && (!path || !*path)) {
+        char *html = render_directory_listing(NULL, clone_locations + first_root, root_count,
+                                               endpoint, 0);
+        enum MHD_Result ret = send_html(conn, MHD_HTTP_OK, html);
+        free(html);
+        return ret;
+    }
+
+    char home_buf[PATH_MAX];
     if (!path || path[0] != '/') {
+        if (clone)
+            return vm_storage_message(conn, MHD_HTTP_FORBIDDEN, "Choose a configured clone location.", NULL);
         /* Default to the real user's home when running under sudo,
          * otherwise fall back to /home for systemd service context */
         const char *sudo_user = getenv("SUDO_USER");
         if (sudo_user) {
-            static char home_buf[PATH_MAX];
             snprintf(home_buf, sizeof(home_buf), "/home/%s", sudo_user);
             path = home_buf;
         } else {
@@ -1399,7 +1510,6 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
         }
     }
 
-    /* Security: resolve realpath, reject anything containing ".." */
     char resolved[PATH_MAX];
     if (!realpath(path, resolved)) {
         char *html = render_error("Directory not found");
@@ -1407,6 +1517,9 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
         free(html);
         return ret;
     }
+    if (clone && !within_clone_location(resolved))
+        return vm_storage_message(conn, MHD_HTTP_FORBIDDEN,
+                                  "This folder is outside the configured clone locations.", NULL);
 
     DIR *dir = opendir(resolved);
     if (!dir) {
@@ -1416,25 +1529,36 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
         return ret;
     }
 
-    /* Collect directory entries */
-    char **entries = NULL;
+    int show_parent = 1;
+    if (clone) {
+        char parent_path[PATH_MAX + 3], parent[PATH_MAX];
+        snprintf(parent_path, sizeof(parent_path), "%s/..", resolved);
+        show_parent = !str_eq(resolved, "/") && realpath(parent_path, parent) &&
+                      within_clone_location(parent);
+    }
+
+    const char **entries = NULL;
     int count = 0;
+    int allocation_failed = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
-        if (ent->d_name[0] == '.' && strcmp(ent->d_name, "..") != 0)
-            continue;
-        if (strcmp(ent->d_name, ".") == 0)
+        if (ent->d_name[0] == '.' && !(show_parent && str_eq(ent->d_name, "..")))
             continue;
 
-        /* Check if it's a directory */
-        char fullpath[PATH_MAX + 256];
-        snprintf(fullpath, sizeof(fullpath), "%s/%s", resolved, ent->d_name);
         struct stat st;
-        if (stat(fullpath, &st) != 0 || !S_ISDIR(st.st_mode))
+        if (fstatat(dirfd(dir), ent->d_name, &st, clone ? AT_SYMLINK_NOFOLLOW : 0) < 0 ||
+            !S_ISDIR(st.st_mode))
             continue;
 
-        entries = realloc(entries, (count + 1) * sizeof(char *));
-        entries[count++] = strdup(ent->d_name);
+        char *name = strdup(ent->d_name);
+        const char **next = name ? realloc(entries, (count + 1) * sizeof(*entries)) : NULL;
+        if (!next) {
+            free(name);
+            allocation_failed = 1;
+            break;
+        }
+        entries = next;
+        entries[count++] = name;
     }
     closedir(dir);
 
@@ -1444,24 +1568,27 @@ static enum MHD_Result handle_browse_dir(struct MHD_Connection *conn,
             int i_is_parent = strcmp(entries[i], "..") == 0;
             int j_is_parent = strcmp(entries[j], "..") == 0;
             if (j_is_parent || (!i_is_parent && strcmp(entries[i], entries[j]) > 0)) {
-                char *tmp = entries[i];
+                const char *tmp = entries[i];
                 entries[i] = entries[j];
                 entries[j] = tmp;
             }
         }
     }
 
-    char *html = render_directory_listing(resolved, entries, count);
+    char *html = allocation_failed ? NULL
+               : render_directory_listing(resolved, entries, count, endpoint, clone && root_count > 1);
 
-    for (int i = 0; i < count; i++) free(entries[i]);
+    for (int i = 0; i < count; i++) free((char *)entries[i]);
     free(entries);
 
+    if (!html)
+        return vm_storage_message(conn, MHD_HTTP_INTERNAL_SERVER_ERROR, "Cannot list folders.", NULL);
     enum MHD_Result ret = send_html(conn, MHD_HTTP_OK, html);
     free(html);
     return ret;
 }
 
-enum MHD_Result route_dispatch(struct MHD_Connection *connection,
+static enum MHD_Result dispatch_locked(struct MHD_Connection *connection,
                                 const char *url,
                                 const char *method,
                                 const char *upload_data,
@@ -1501,15 +1628,22 @@ enum MHD_Result route_dispatch(struct MHD_Connection *connection,
 
     enum MHD_Result result;
 
-    /* GET /api/browse?path=... */
-    if (seg1 && str_eq(seg1, "browse") && str_eq(method, "GET")) {
+    int clone_browser = str_eq(seg1, "clone-destinations");
+    if (str_eq(method, "GET") && (clone_browser || str_eq(seg1, "browse"))) {
         const char *browse_path = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "path");
-        result = handle_browse_dir(connection, browse_path);
+        result = handle_browse_dir(connection, browse_path, clone_browser);
         goto cleanup;
     }
 
     if (!seg1 || !str_eq(seg1, "vms")) {
         result = send_404(connection);
+        goto cleanup;
+    }
+
+    if (active_clone_source && (is_post || is_delete || is_put)) {
+        result = vm_storage_message(connection, MHD_HTTP_CONFLICT,
+                                    "A clone is in progress. Wait for it to finish before changing VMs.",
+                                    NULL);
         goto cleanup;
     }
 
@@ -1532,6 +1666,10 @@ enum MHD_Result route_dispatch(struct MHD_Connection *connection,
     }
 
     if (str_eq(seg3, "clone") || str_eq(seg3, "delete")) {
+        if (str_eq(seg3, "clone") && str_eq(seg4, "progress") && !seg5 && str_eq(method, "GET")) {
+            result = handle_clone_progress(connection, vm_name);
+            goto cleanup;
+        }
         int show_form = str_eq(seg4, "form") && !seg5 && str_eq(method, "GET");
         if (show_form || (!seg4 && is_post)) {
             request_context_t *ctx = is_post ? *con_cls : NULL;
@@ -1695,6 +1833,16 @@ cleanup:
     free(seg3);
     free(seg4);
     free(seg5);
+    return result;
+}
+
+enum MHD_Result route_dispatch(struct MHD_Connection *connection, const char *url,
+                                const char *method, const char *upload_data,
+                                size_t *upload_data_size, void **con_cls)
+{
+    pthread_mutex_lock(&routes_lock);
+    enum MHD_Result result = dispatch_locked(connection, url, method, upload_data, upload_data_size, con_cls);
+    pthread_mutex_unlock(&routes_lock);
     return result;
 }
 

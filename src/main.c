@@ -9,6 +9,7 @@
 #include "libvirt_backend.h"
 #include "vm_backend.h"
 #include "dirty_state.h"
+#include "routes.h"
 
 #include "server.h"
 
@@ -29,7 +30,8 @@ static void print_usage(const char *prog)
            "  -s, --static-dir DIR   Static file directory (default: ./static)\n"
            "  -u, --uri URI          Libvirt connection URI (default: qemu:///system)\n"
            "      --dirty-state PATH  Dirty-state JSON path (default: %s)\n"
-           "      --clone-root DIR    Parent directory for all new VM clones\n"
+           "      --clone-root DIR    Default parent directory for VM clones\n"
+           "      --clone-location DIR  Offer another clone destination (repeatable)\n"
            "  -h, --help             Show this help message\n",
            prog, DIRTY_STATE_DEFAULT_PATH);
 }
@@ -51,6 +53,7 @@ int main(int argc, char *argv[])
         { "uri",        required_argument, NULL, 'u' },
         { "dirty-state", required_argument, NULL, 1000 },
         { "clone-root", required_argument, NULL, 1001 },
+        { "clone-location", required_argument, NULL, 1002 },
         { "help",        no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 }
     };
@@ -78,6 +81,12 @@ int main(int argc, char *argv[])
         case 1001:
             clone_root = optarg;
             break;
+        case 1002:
+            if (config_add_clone_location(&cfg, optarg) < 0) {
+                fprintf(stderr, "Invalid or excess clone location: %s\n", optarg);
+                return 1;
+            }
+            break;
         case 'h':
             print_usage(argv[0]);
             return 0;
@@ -90,6 +99,12 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Clone root must be an absolute path: %s\n", clone_root);
         return 1;
     }
+    const char *clone_locations[MAX_CLONE_LOCATIONS + 1] = {clone_root};
+    size_t clone_location_count = 1;
+    for (size_t i = 0; i < cfg.clone_location_count; i++)
+        if (!str_eq(cfg.clone_locations[i], clone_root))
+            clone_locations[clone_location_count++] = cfg.clone_locations[i];
+    routes_set_clone_locations(clone_locations, clone_location_count);
 
     /* Set up signal handlers for graceful shutdown */
     struct sigaction sa = { .sa_handler = signal_handler };
@@ -110,7 +125,6 @@ int main(int argc, char *argv[])
 
     /* Initialize libvirt backend */
     vm_backend_t *be = libvirt_backend_get();
-    libvirt_backend_set_clone_root(clone_root);
     backend_set(be);
     if (be->connect(libvirt_uri) != 0) {
         log_msg(LOG_ERROR, "Failed to connect to libvirt");

@@ -191,7 +191,52 @@
             setTimeout(function() { toast.remove(); }, 4000);
         }
 
+        function trackVmClone(form) {
+            if (form.dataset.deleting !== '0') return;
+            var indicator = form.querySelector('.htmx-indicator');
+            var url = '/api/vms/' + encodeURIComponent(form.dataset.vm) + '/clone/progress?name=' +
+                encodeURIComponent(form.elements.new_name.value);
+            var progress = {};
+            form.cloneProgress = progress;
+            indicator.textContent = 'Preparing clone…';
+
+            async function refreshProgress() {
+                try {
+                    var response = await fetch(url, {cache: 'no-store'});
+                    var update = response.ok ? await response.json() : null;
+                    if (form.cloneProgress !== progress || !form.isConnected) return;
+                    if (update && update.stage === 'copying') {
+                        indicator.textContent = 'Copying disks…';
+                        if (update.bytesWritten) {
+                            var gib = update.bytesWritten / (1024 ** 3);
+                            var count = gib >= 1 ? gib.toFixed(2) + ' GiB' : (gib * 1024).toFixed(1) + ' MiB';
+                            indicator.textContent += ' ' + count + ' written';
+                        }
+                    } else if (update && update.stage === 'syncing') {
+                        indicator.textContent = 'Syncing disk data…';
+                    } else if (update && update.stage === 'finalizing') {
+                        indicator.textContent = 'Saving the VM and its snapshots…';
+                    }
+                } catch (error) {
+                    // A missed progress poll does not stop the clone request.
+                }
+                if (form.cloneProgress === progress && form.isConnected)
+                    progress.timer = setTimeout(refreshProgress, 1000);
+            }
+            progress.timer = setTimeout(refreshProgress, 1000);
+        }
+
         function finishVmStorageAction(form, event) {
+            if (form.cloneProgress) {
+                clearTimeout(form.cloneProgress.timer);
+                form.cloneProgress = null;
+            }
+            if (event.detail.xhr.status === 0 && form.dataset.deleting === '0') {
+                var failure = document.createElement('div');
+                failure.className = 'alert alert-error';
+                failure.textContent = 'Connection lost. Check the VM list before retrying the clone.';
+                form.querySelector('#vm-storage-result').replaceChildren(failure);
+            }
             if (event.detail.xhr.status !== 200) return;
             var result = form.querySelector('#vm-storage-result');
             if (form.dataset.deleting === '0') {
@@ -347,30 +392,51 @@
         // hard-refresh poll on every panel catches guest-agent readiness.
 
         /* ── Directory Browser ────────────────────────────────── */
-        function openDirBrowser() {
+        function openDirBrowser(mode) {
             var existing = document.getElementById('dir-browser-modal');
             if (existing) existing.remove();
 
+            var clone = mode === 'clone';
+            var endpoint = clone ? '/api/clone-destinations' : '/api/browse';
+            var path = clone ? document.getElementById('vm-clone-location').value : '';
             var modal = document.createElement('div');
             modal.id = 'dir-browser-modal';
             modal.className = 'modal-overlay';
-            modal.onclick = function(e) { if (e.target === modal) modal.remove(); };
-            modal.innerHTML = '<div class="modal" onclick="event.stopPropagation()">' +
-                '<h3>Select Directory</h3>' +
+            modal.dataset.mode = clone ? 'clone' : 'share';
+            modal.opener = document.activeElement;
+            modal.onclick = function(e) { if (e.target === modal) closeDirBrowser(); };
+            modal.onkeydown = function(e) { if (e.key === 'Escape') closeDirBrowser(); };
+            modal.innerHTML = '<div class="modal" role="dialog" aria-modal="true" ' +
+                'aria-labelledby="dir-browser-title" tabindex="-1">' +
+                '<h3 id="dir-browser-title">' + (clone ? 'Choose clone location' : 'Select Directory') + '</h3>' +
                 '<div id="dir-browser-content"><p class="placeholder">Loading… <span class="spinner"></span></p></div>' +
                 '</div>';
             document.body.appendChild(modal);
+            modal.querySelector('.modal').focus();
 
-            htmx.ajax('GET', '/api/browse', {target: '#dir-browser-content', swap: 'innerHTML'});
+            if (path) endpoint += '?path=' + encodeURIComponent(path);
+            htmx.ajax('GET', endpoint, {target: '#dir-browser-content', swap: 'innerHTML'});
+        }
+
+        function closeDirBrowser() {
+            var modal = document.getElementById('dir-browser-modal');
+            if (!modal) return;
+            modal.remove();
+            if (modal.opener) modal.opener.focus();
         }
 
         function selectDirectory(path) {
-            document.getElementById('sf-source-dir').value = path;
-            var p = path.replace(/\/$/, '');
-            var n = p.split('/').pop() || 'share';
-            document.getElementById('sf-mount-tag').value = 'sf_' + n.replace(/[^a-zA-Z0-9_-]/g, '_');
             var modal = document.getElementById('dir-browser-modal');
-            if (modal) modal.remove();
+            if (!modal) return;
+            if (modal.dataset.mode === 'clone') {
+                document.getElementById('vm-clone-location').value = path;
+            } else {
+                document.getElementById('sf-source-dir').value = path;
+                var p = path.replace(/\/$/, '');
+                var n = p.split('/').pop() || 'share';
+                document.getElementById('sf-mount-tag').value = 'sf_' + n.replace(/[^a-zA-Z0-9_-]/g, '_');
+            }
+            closeDirBrowser();
         }
     </script>
 </body>

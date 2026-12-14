@@ -249,7 +249,8 @@ char *render_vm_list(vm_info_t **vms, int count)
     return sb_finish(&sb);
 }
 
-char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm)
+char *render_vm_storage_form(const char *name, const char *uuid, int deleting, int has_tpm,
+                             const char *clone_root, int browse)
 {
     char *display_name = html_escape(name);
     char *escaped_uuid = html_escape(uuid);
@@ -264,8 +265,9 @@ char *render_vm_storage_form(const char *name, const char *uuid, int deleting, i
         "<p><strong>%s</strong></p>"
         "<form hx-post=\"/api/vms/%s/%s\" hx-target=\"#vm-storage-result\""
         " hx-headers='{\"X-QSWM-VM-Operation\":\"1\"}'"
-        " hx-disabled-elt=\"find button[type=submit], find button[type=button]\""
-        " data-vm=\"%s\" data-deleting=\"%d\" hx-on::after-request=\"finishVmStorageAction(this, event)\">"
+        " hx-disabled-elt=\"find button[type=submit], find button[type=button], find .modal-actions button[type=button]\""
+        " data-vm=\"%s\" data-deleting=\"%d\" hx-on::before-request=\"trackVmClone(this)\""
+        " hx-on::after-request=\"finishVmStorageAction(this, event)\">"
         "<input type=\"hidden\" name=\"uuid\" value=\"%s\">",
         action, display_name, path, deleting ? "delete" : "clone",
         display_name, deleting, escaped_uuid);
@@ -281,6 +283,21 @@ char *render_vm_storage_form(const char *name, const char *uuid, int deleting, i
             "<div class=\"form-group\"><label for=\"vm-storage-name\">New VM name</label>"
             "<input id=\"vm-storage-name\" name=\"new_name\" maxlength=\"128\" required autocomplete=\"off\""
             " pattern=\"[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,127}\"></div>");
+        char *location = html_escape(clone_root);
+        sb_appendf(&sb,
+            "<div class=\"form-group\"><label for=\"vm-clone-location\">Save in</label>"
+            "<div class=\"input-with-button\">"
+            "<input id=\"vm-clone-location\" class=\"form-input\" name=\"clone_location\""
+            " value=\"%s\" placeholder=\"Automatic (based on the source VM)\""
+            " aria-describedby=\"vm-clone-location-help\" readonly>", location);
+        free(location);
+        if (browse)
+            sb_append(&sb,
+                "<button type=\"button\" class=\"btn btn-secondary\""
+                " onclick=\"openDirBrowser('clone')\">Browse…</button>");
+        sb_append(&sb,
+            "</div><p id=\"vm-clone-location-help\" class=\"form-hint\">"
+            "Creates a folder with the new VM name.</p></div>");
         if (has_tpm)
             sb_append(&sb,
                 "<div class=\"form-group\"><label for=\"vm-storage-tpm\">TPM for the clone</label>"
@@ -761,73 +778,64 @@ char *render_add_shared_folder_form(const char *vm_name)
 /*  render_directory_listing                                          */
 /* ------------------------------------------------------------------ */
 
-char *render_directory_listing(const char *current_path, char **entries, int count)
+char *render_directory_listing(const char *current_path, const char *const *entries, int count,
+                               const char *endpoint, int show_locations)
 {
     strbuf_t sb;
     sb_init(&sb, 4096);
 
-    char *esc_path = html_escape(current_path);
-    char *url_path = url_encode(current_path);
-
     sb_append(&sb, "<div class=\"dir-browser\">\n");
-    sb_appendf(&sb, "    <div class=\"dir-current-path\">\xf0\x9f\x93\x81 %s</div>\n", esc_path);
+    if (show_locations)
+        sb_appendf(&sb,
+            "<button type=\"button\" class=\"btn btn-sm btn-ghost\" hx-get=\"%s\""
+            " hx-target=\"#dir-browser-content\">Storage locations</button>", endpoint);
+    char *esc_path = html_escape(current_path ? current_path : "Storage locations");
+    sb_appendf(&sb, "    <div class=\"dir-current-path\">%s</div>\n", esc_path);
     sb_append(&sb, "    <div class=\"dir-list\">\n");
 
     for (int i = 0; i < count; i++) {
-        char *esc_name = html_escape(entries[i]);
-        int is_parent = strcmp(entries[i], "..") == 0;
+        int is_parent = str_eq(entries[i], "..");
+        char *label = html_escape(is_parent ? "Parent folder" : entries[i]);
 
-        /* Build full path for this entry */
-        char fullpath[4096];
-        if (is_parent) {
-            /* Go up one level */
+        char *fullpath;
+        if (!current_path) {
+            fullpath = str_dup(entries[i]);
+        } else if (is_parent) {
             const char *last_slash = strrchr(current_path, '/');
-            if (last_slash && last_slash != current_path) {
-                snprintf(fullpath, sizeof(fullpath), "%.*s",
-                         (int)(last_slash - current_path), current_path);
-            } else {
-                snprintf(fullpath, sizeof(fullpath), "/");
-            }
+            fullpath = last_slash && last_slash != current_path
+                     ? strndup(current_path, (size_t)(last_slash - current_path))
+                     : str_dup("/");
         } else {
-            if (strcmp(current_path, "/") == 0)
-                snprintf(fullpath, sizeof(fullpath), "/%s", entries[i]);
-            else
-                snprintf(fullpath, sizeof(fullpath), "%s/%s", current_path, entries[i]);
+            fullpath = str_fmt("%s%s%s", current_path, str_eq(current_path, "/") ? "" : "/", entries[i]);
         }
         char *url_fullpath = url_encode(fullpath);
-        char *esc_fullpath = html_escape(fullpath);
+        if (fullpath && label && url_fullpath)
+            sb_appendf(&sb,
+                "        <button type=\"button\" class=\"dir-entry\" hx-get=\"%s?path=%s\""
+                " hx-target=\"#dir-browser-content\" hx-swap=\"innerHTML\">%s</button>\n",
+                endpoint, url_fullpath, label);
 
-        sb_appendf(&sb,
-            "        <div class=\"dir-entry\" "
-            "hx-get=\"/api/browse?path=%s\" "
-            "hx-target=\"#dir-browser-content\" "
-            "hx-swap=\"innerHTML\">"
-            "%s %s</div>\n",
-            url_fullpath,
-            is_parent ? "\xe2\xac\x86\xef\xb8\x8f" : "\xf0\x9f\x93\x82",
-            esc_name);
-
-        free(esc_name);
+        free(label);
         free(url_fullpath);
-        free(esc_fullpath);
+        free(fullpath);
     }
 
     sb_append(&sb, "    </div>\n");
 
-    /* "Select this directory" button */
-    sb_appendf(&sb,
-        "    <div class=\"dir-actions\">\n"
-        "        <button class=\"btn btn-primary\" "
-        "onclick=\"selectDirectory(&#39;%s&#39;)\">Select This Folder</button>\n"
-        "        <button class=\"btn btn-ghost\" "
-        "onclick=\"document.getElementById(&#39;dir-browser-modal&#39;).remove()\">Cancel</button>\n"
-        "    </div>\n",
-        esc_path);
+    sb_append(&sb, "    <div class=\"dir-actions\">\n");
+    if (current_path)
+        sb_appendf(&sb,
+            "        <button type=\"button\" class=\"btn btn-primary\" data-path=\"%s\""
+            " onclick=\"selectDirectory(this.dataset.path)\">Select This Folder</button>\n",
+            esc_path);
+    sb_append(&sb,
+        "        <button type=\"button\" class=\"btn btn-ghost\" "
+        "onclick=\"closeDirBrowser()\">Cancel</button>\n"
+        "    </div>\n");
 
     sb_append(&sb, "</div>\n");
 
     free(esc_path);
-    free(url_path);
     return sb_finish(&sb);
 }
 
