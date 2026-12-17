@@ -314,6 +314,12 @@ All copied disks, external snapshot overlays, and backing files go into the clon
 
 At clone time, qswm also exports the clone's definition to `<clone-name>.xml` and writes one XML file per snapshot in `snapshots/`. When the clone has a current snapshot, `snapshots/current` records its ID. The XML points to the clone's storage and uses libvirt's export without sensitive fields. The clone copies the source directory and export permissions where matching files exist. When qswm runs as root, it also copies their ownership. If the source has no export, qswm uses mode `0755` for the snapshots directory and `0644` for the exported files. These files capture the initial clone state. Libvirt manages the live definitions and any later snapshot changes.
 
+### Renaming a VM
+
+Shut down the VM and choose **Rename VM** in the VM list. Enter the new name. qswm renames the VM and its dedicated storage folder together, updates VM-named disk files and exports, and retains the VM UUID and snapshot history.
+
+The writable disks and their backing files must be directly inside the VM's named folder. The destination name and folder must be available. A shared disk, unmanaged duplicate export folder, backup checkpoint, managed save, or external snapshot with a separate RAM file blocks the rename.
+
 ### Deleting a VM and its disks
 
 1. Shut down the VM and wait for **shut off**.
@@ -324,7 +330,7 @@ Deletion also removes matching XML exports from the VM's disk directory and its 
 
 qswm checks other domains on the same libvirt connection for references to those files, including references through snapshot and backing chains. If another domain uses an owned file, deletion stops before undefining the VM. Backing files that are only referenced as bases and have no ownership record are kept. This protects templates used to build linked VMs. A qswm clone records its private backing copies so those files can be removed with it.
 
-Storage checks are scoped to the configured libvirt connection. Coordinate any changes made through other libvirt clients or directly against the disk images while cloning or deleting.
+Storage checks are scoped to the configured libvirt connection. Coordinate any changes made through other libvirt clients or directly against the disk images while cloning, renaming, or deleting.
 
 ### VM storage requirements
 

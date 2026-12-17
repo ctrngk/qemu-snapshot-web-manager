@@ -101,6 +101,39 @@ clone_form() {
     curl -fsS "$url/api/vms/$vm/clone/form?uuid=$(vir domuuid "$vm")"
 }
 
+mkdir -p "$images/rename-source/snapshots" "$images/rename-taken"
+qemu-img create -q -f qcow2 "$images/rename-source/rename-source.qcow2" 32M
+define_vm rename-source "$images/rename-source/rename-source.qcow2"
+rename_uuid=$(vir domuuid rename-source)
+vir snapshot-create-as rename-source installed
+vir snapshot-create-as rename-source updated --disk-only --atomic \
+    --diskspec "vda,file=$images/rename-source/rename-source-updated.qcow2"
+vir dumpxml --inactive rename-source >"$images/rename-source/rename-source.xml"
+vir snapshot-dumpxml rename-source installed >"$images/rename-source/snapshots/installed.xml"
+vir snapshot-dumpxml rename-source updated >"$images/rename-source/snapshots/updated.xml"
+vir snapshot-current rename-source --name >"$images/rename-source/snapshots/current"
+operation 409 rename-source rename new_name rename-taken
+test "$(vir domuuid rename-source)" = "$rename_uuid"
+define_vm rename-peer "$images/rename-source/rename-source.qcow2"
+operation 409 rename-source rename new_name renamed
+test ! -e "$images/renamed"
+vir undefine rename-peer
+curl -fsS "$url/api/vms/rename-source/rename/form?uuid=$rename_uuid" | rg -q 'Rename VM'
+operation 200 rename-source rename new_name renamed
+test "$(vir domuuid renamed)" = "$rename_uuid"
+test ! -e "$images/rename-source"
+test ! -e "$images/renamed/rename-source.xml"
+test -s "$images/renamed/renamed.xml"
+test -e "$images/renamed/renamed.qcow2"
+test "$(vir snapshot-current renamed --name)" = updated
+vir snapshot-dumpxml renamed installed | rg -Fq "$images/renamed/renamed.qcow2"
+vir snapshot-dumpxml renamed updated | rg -Fq "$images/renamed/renamed-updated.qcow2"
+rg -Fq "$images/renamed/renamed-updated.qcow2" "$images/renamed/snapshots/updated.xml"
+test "$(vir domblklist renamed --inactive | awk '$1 == "vda" { print $2 }')" = "$images/renamed/renamed-updated.qcow2"
+qemu-img info --backing-chain "$images/renamed/renamed-updated.qcow2" | rg -Fq 'backing file: renamed.qcow2'
+operation 200 renamed delete confirm_name renamed
+test ! -e "$images/renamed"
+
 mkdir "$images/dedicated-source"
 dedicated_disk="$images/dedicated-source/dedicated-source.qcow2"
 qemu-img create -q -f qcow2 "$dedicated_disk" 32M
@@ -473,6 +506,18 @@ rg -Fq "$images/alternate &amp; archive/QA&#39;s guests/Clones &amp; exports/alt
 test -s "$nested/$new_folder/alternate-copy/alternate-copy.xml"
 test "$(cat "$nested/$new_folder/alternate-copy/snapshots/current")" = outside-folder
 test ! -e "$images/vms/alternate-copy"
-operation 200 alternate-copy delete confirm_name alternate-copy
+alternate_uuid=$(vir domuuid alternate-copy)
+mkdir "$images/vms/alternate-copy"
+cp "$nested/$new_folder/alternate-copy/alternate-copy.xml" "$images/vms/alternate-copy/"
+operation 409 alternate-copy rename new_name alternate-renamed
+unlink "$images/vms/alternate-copy/alternate-copy.xml"
+rmdir "$images/vms/alternate-copy"
+operation 200 alternate-copy rename new_name alternate-renamed
 test ! -e "$nested/$new_folder/alternate-copy"
+test "$(vir domuuid alternate-renamed)" = "$alternate_uuid"
+test -s "$nested/$new_folder/alternate-renamed/alternate-renamed.xml"
+rg -Fq 'alternate-renamed.xml' "$nested/$new_folder/alternate-renamed/snapshots/.qswm-export.json"
+test "$(vir snapshot-current alternate-renamed --name)" = outside-folder
+operation 200 alternate-renamed delete confirm_name alternate-renamed
+test ! -e "$nested/$new_folder/alternate-renamed"
 printf 'VM storage integration passed.\n'

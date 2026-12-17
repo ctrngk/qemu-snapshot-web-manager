@@ -2850,6 +2850,18 @@ static int lv_delete_vm(const char *name, const char *uuid,
     return rc;
 }
 
+static int lv_rename_vm(const char *name, const char *uuid, const char *new_name,
+                        const char *const *locations, size_t location_count)
+{
+    virDomainPtr domain = lv_lookup_storage_domain(name, uuid);
+    if (!domain)
+        return -1;
+    int rc = lv_storage_rename(domain, new_name, locations, location_count,
+                               lv_last_error, sizeof(lv_last_error));
+    virDomainFree(domain);
+    return rc;
+}
+
 static vm_backend_t libvirt_be = {
     .name                = "libvirt",
     .connect             = lv_connect,
@@ -2864,6 +2876,7 @@ static vm_backend_t libvirt_be = {
     .vm_clone_has_tpm    = lv_clone_has_tpm,
     .vm_clone            = lv_clone_vm,
     .vm_delete           = lv_delete_vm,
+    .vm_rename           = lv_rename_vm,
     .list_snapshots      = lv_list_snapshots,
     .create_snapshot     = lv_create_snapshot,
     .delete_snapshot     = lv_delete_snapshot,

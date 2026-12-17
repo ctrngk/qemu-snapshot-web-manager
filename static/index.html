@@ -192,7 +192,7 @@
         }
 
         function trackVmClone(form) {
-            if (form.dataset.deleting !== '0') return;
+            if (form.dataset.operation !== 'clone') return;
             var indicator = form.querySelector('.htmx-indicator');
             var url = '/api/vms/' + encodeURIComponent(form.dataset.vm) + '/clone/progress?name=' +
                 encodeURIComponent(form.elements.new_name.value);
@@ -231,15 +231,15 @@
                 clearTimeout(form.cloneProgress.timer);
                 form.cloneProgress = null;
             }
-            if (event.detail.xhr.status === 0 && form.dataset.deleting === '0') {
+            if (event.detail.xhr.status === 0) {
                 var failure = document.createElement('div');
                 failure.className = 'alert alert-error';
-                failure.textContent = 'Connection lost. Check the VM list before retrying the clone.';
+                failure.textContent = 'Connection lost. Check the VM list before retrying.';
                 form.querySelector('#vm-storage-result').replaceChildren(failure);
             }
             if (event.detail.xhr.status !== 200) return;
             var result = form.querySelector('#vm-storage-result');
-            if (form.dataset.deleting === '0') {
+            if (form.dataset.operation === 'clone') {
                 var actions = form.querySelector('.modal-actions');
                 var close = actions.querySelector('button[type=button]');
                 close.textContent = 'Close';
@@ -250,6 +250,14 @@
             }
 
             var message = result.textContent.trim();
+            if (form.dataset.operation === 'rename') {
+                if (window.currentVm === form.dataset.vm) {
+                    selectVm(form.elements.namedItem('new_name').value);
+                }
+                showToast(message, 'success');
+                form.closest('.modal-overlay').remove();
+                return;
+            }
             if (window.currentVm === form.dataset.vm) {
                 sessionStorage.setItem('qswm-vm-storage-message', message);
                 window.location.reload();

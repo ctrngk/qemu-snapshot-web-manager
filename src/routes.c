@@ -420,21 +420,24 @@ static enum MHD_Result handle_clone_progress(struct MHD_Connection *conn, const 
 }
 
 static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char *vm,
-                                         int deleting, int show_form, const char *body)
+                                         vm_storage_action_t action, int show_form, const char *body)
 {
     vm_backend_t *backend = backend_get();
-    if (!backend || (deleting ? !backend->vm_delete : !backend->vm_clone))
+    int cloning = action == VM_STORAGE_CLONE;
+    int deleting = action == VM_STORAGE_DELETE;
+    if (!backend || (cloning && !backend->vm_clone) || (deleting && !backend->vm_delete) ||
+        (action == VM_STORAGE_RENAME && !backend->vm_rename))
         return send_404(conn);
 
     if (show_form) {
         const char *uuid = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "uuid");
         if (!uuid)
             return send_404(conn);
-        int has_tpm = !deleting && backend->vm_clone_has_tpm
+        int has_tpm = cloning && backend->vm_clone_has_tpm
                     ? backend->vm_clone_has_tpm(vm, uuid) : 0;
         if (has_tpm < 0)
             return vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), NULL);
-        char *html = render_vm_storage_form(vm, uuid, deleting, has_tpm, clone_locations[0]);
+        char *html = render_vm_storage_form(vm, uuid, action, has_tpm, clone_locations[0]);
         enum MHD_Result result = send_html(conn, MHD_HTTP_OK, html);
         free(html);
         return result;
@@ -447,11 +450,11 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
 
     char *uuid = form_value(body, "uuid");
     char *name = form_value(body, deleting ? "confirm_name" : "new_name");
-    char *tpm_choice = deleting ? NULL : form_value(body, "tpm");
-    char *location_choice = deleting ? NULL : form_value(body, "clone_location");
+    char *tpm_choice = cloning ? form_value(body, "tpm") : NULL;
+    char *location_choice = cloning ? form_value(body, "clone_location") : NULL;
     char resolved[PATH_MAX];
     int folder = -1;
-    const char *location = deleting ? NULL : clone_location(location_choice, resolved, &folder);
+    const char *location = cloning ? clone_location(location_choice, resolved, &folder) : NULL;
     vm_clone_tpm_t tpm = VM_CLONE_TPM_UNSPECIFIED;
     if (str_eq(tpm_choice, "new"))
         tpm = VM_CLONE_TPM_NEW;
@@ -465,21 +468,27 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
                      : "Enter a name for the new VM.", NULL);
     } else if (tpm_choice && tpm == VM_CLONE_TPM_UNSPECIFIED) {
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST, "Choose New TPM or No TPM.", NULL);
-    } else if (!deleting && !location) {
+    } else if (cloning && !location) {
         result = vm_storage_message(conn, MHD_HTTP_BAD_REQUEST,
                                      "Choose an existing folder within a configured clone location or writable mounted volume.", NULL);
     } else {
         char *directory = NULL;
-        int rc = deleting ? backend->vm_delete(vm, uuid, clone_locations, clone_location_count)
-                          : run_clone(backend, vm, uuid, name, tpm, location, &directory);
+        int rc = deleting ? backend->vm_delete(vm, uuid, clone_locations, clone_location_count) :
+                 cloning ? run_clone(backend, vm, uuid, name, tpm, location, &directory) :
+                 backend->vm_rename(vm, uuid, name, clone_locations, clone_location_count);
         if (rc != 0) {
             result = vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), "vmStateChanged");
         } else {
             dirty_state_forget(name);
-            if (!deleting && vm_is_dirty(vm, VM_SHUTOFF))
-                dirty_state_mark_dirty(name);
+            if (!deleting) {
+                if (vm_is_dirty(vm, VM_SHUTOFF))
+                    dirty_state_mark_dirty(name);
+                if (!cloning)
+                    dirty_state_forget(vm);
+            }
             char *message = directory ? str_fmt("Clone saved in %s", directory) : NULL;
-            const char *fallback = deleting ? "VM and its owned storage deleted" : "VM cloned";
+            const char *fallback = deleting ? "VM and its owned storage deleted" :
+                                   cloning ? "VM cloned" : "VM and its storage folder renamed";
             result = vm_storage_message(conn, MHD_HTTP_OK,
                                         message ? message : fallback, "vmStateChanged");
             free(message);
@@ -1843,7 +1852,7 @@ static enum MHD_Result dispatch_locked(struct MHD_Connection *connection,
         goto cleanup;
     }
 
-    if (str_eq(seg3, "clone") || str_eq(seg3, "delete")) {
+    if (str_eq(seg3, "clone") || str_eq(seg3, "delete") || str_eq(seg3, "rename")) {
         if (str_eq(seg3, "clone") && str_eq(seg4, "progress") && !seg5 && str_eq(method, "GET")) {
             result = handle_clone_progress(connection, vm_name);
             goto cleanup;
@@ -1851,7 +1860,9 @@ static enum MHD_Result dispatch_locked(struct MHD_Connection *connection,
         int show_form = str_eq(seg4, "form") && !seg5 && str_eq(method, "GET");
         if (show_form || (!seg4 && is_post)) {
             request_context_t *ctx = is_post ? *con_cls : NULL;
-            result = handle_vm_storage(connection, vm_name, str_eq(seg3, "delete"),
+            vm_storage_action_t action = str_eq(seg3, "delete") ? VM_STORAGE_DELETE :
+                                         str_eq(seg3, "rename") ? VM_STORAGE_RENAME : VM_STORAGE_CLONE;
+            result = handle_vm_storage(connection, vm_name, action,
                                        show_form, ctx ? ctx->body : NULL);
         } else {
             result = send_405(connection);

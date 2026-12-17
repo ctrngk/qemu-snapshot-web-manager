@@ -58,6 +58,8 @@ typedef enum {
 
 typedef void (*vm_clone_progress_fn)(vm_clone_phase_t phase, uint64_t bytes_written);
 
+typedef enum { VM_STORAGE_CLONE, VM_STORAGE_DELETE, VM_STORAGE_RENAME } vm_storage_action_t;
+
 /* ─── Backend vtable ─── */
 typedef struct vm_backend {
     const char *name;   /* "libvirt" or "utm" */
@@ -82,6 +84,8 @@ typedef struct vm_backend {
                      vm_clone_tpm_t tpm, const char *location, char **directory,
                      vm_clone_progress_fn progress);
     int  (*vm_delete)(const char *vm_name, const char *uuid,
+                      const char *const *locations, size_t location_count);
+    int  (*vm_rename)(const char *vm_name, const char *uuid, const char *new_name,
                       const char *const *locations, size_t location_count);
 
     /* Snapshot operations */

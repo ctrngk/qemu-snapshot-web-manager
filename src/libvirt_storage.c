@@ -35,6 +35,7 @@ static const char *const snapshot_disk_tags[] = {"disks", "revertDisks"};
 typedef struct {
     char *source;
     char *destination;
+    char *backing_file;
     const char *format;             /* "raw", "qcow2" or NULL for non-disk state */
     size_t backing;                 /* index, or SIZE_MAX */
     struct stat stat;
@@ -42,6 +43,7 @@ typedef struct {
     bool firmware;
     bool created;
     bool missing;
+    bool rebased;
 } image_t;
 
 typedef struct {
@@ -59,6 +61,7 @@ typedef struct {
     int snapshot_count;
     size_t first_disk;
     char *directory;
+    const char *rename_source;
     bool mount_permissions;
     char *export_inventory;
     json_t *macs;
@@ -355,6 +358,8 @@ static int add_image(storage_t *storage, const char *path, const char *format,
                 }
                 if (rc == 0)
                     storage->images[i].backing = parent;
+                if (rc == 0 && !(storage->images[i].backing_file = strdup(backing)))
+                    rc = fail(storage, "Cannot record the backing filename: %s", canonical);
             }
             free(full_path);
             free(directory);
@@ -511,7 +516,7 @@ static int check_shut_off(storage_t *storage, virDomainPtr domain)
     if (virDomainGetState(domain, &state, NULL, 0) < 0)
         return libvirt_failed(storage, "Cannot read VM state");
     if (state != VIR_DOMAIN_SHUTOFF)
-        return fail(storage, "Shut down the VM before cloning or deleting it.");
+        return fail(storage, "Shut down the VM before changing its storage.");
     return 0;
 }
 
@@ -593,6 +598,7 @@ static void free_storage(storage_t *storage)
     for (size_t i = 0; i < storage->count; i++) {
         free(storage->images[i].source);
         free(storage->images[i].destination);
+        free(storage->images[i].backing_file);
     }
     free(storage->images);
     for (int i = 0; i < storage->snapshot_count; i++)
@@ -934,6 +940,24 @@ done:
     return rc;
 }
 
+static int set_backing_file(const char *path, const char *format, const char *backing)
+{
+    char *const argv[] = {
+        "qemu-img", "rebase", "-u", "-f", "qcow2", "-F", (char *)format,
+        "-b", (char *)backing, (char *)path, NULL
+    };
+    pid_t pid;
+    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0 || wait_command(pid) < 0)
+        return -1;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int result = fsync(fd);
+    close(fd);
+    return result;
+}
+
 static int relink_backing(storage_t *storage, image_t *image)
 {
     if (image->backing == SIZE_MAX)
@@ -942,22 +966,8 @@ static int relink_backing(storage_t *storage, image_t *image)
     image_t *base = &storage->images[image->backing];
     /* The new backing file is a byte-for-byte copy. Only change the header
      * reference and leave guest data and internal snapshots intact. */
-    char *const argv[] = {
-        "qemu-img", "rebase", "-u", "-f", "qcow2", "-F", (char *)base->format,
-        "-b", strrchr(base->destination, '/') + 1, image->destination, NULL
-    };
-    pid_t pid;
-    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0 || wait_command(pid) < 0)
-        return fail(storage, "Cannot relink the clone's backing file for %s", image->source);
-
-    int fd = open(image->destination, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return fail(storage, "Cannot reopen the cloned overlay: %s", strerror(errno));
-    int result = fsync(fd);
-    close(fd);
-    if (result < 0)
-        return fail(storage, "Cannot sync the cloned overlay: %s", strerror(errno));
-    return 0;
+    return set_backing_file(image->destination, base->format, strrchr(base->destination, '/') + 1) < 0
+        ? fail(storage, "Cannot relink the clone's backing file for %s", image->source) : 0;
 }
 
 static unsigned int undefine_flags(xmlNodePtr root)
@@ -982,7 +992,7 @@ static int name_available(storage_t *storage, const char *name)
     }
     const virError *error = virGetLastError();
     if (!error || error->code != VIR_ERR_NO_DOMAIN)
-        return libvirt_failed(storage, "Cannot verify the clone name");
+        return libvirt_failed(storage, "Cannot verify the destination VM name");
     virResetLastError();
     return 0;
 }
@@ -1475,10 +1485,10 @@ static int rewrite_clone(storage_t *storage, const char *name, vm_clone_tpm_t tp
     return 0;
 }
 
-static int define_snapshots(storage_t *storage, virDomainPtr clone)
+static int define_snapshots(storage_t *storage, virDomainPtr domain, const snapshot_t *snapshots)
 {
     for (int i = 0; i < storage->snapshot_count; i++) {
-        snapshot_t *snapshot = &storage->snapshots[i];
+        const snapshot_t *snapshot = &snapshots[i];
         xmlChar *xml = NULL;
         xmlDocDumpMemory(snapshot->xml, &xml, NULL);
         unsigned int flags = VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE;
@@ -1486,10 +1496,10 @@ static int define_snapshots(storage_t *storage, virDomainPtr clone)
             flags |= VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
 
         virDomainSnapshotPtr imported = xml
-            ? virDomainSnapshotCreateXML(clone, (const char *)xml, flags) : NULL;
+            ? virDomainSnapshotCreateXML(domain, (const char *)xml, flags) : NULL;
         xmlFree(xml);
         if (!imported)
-            return libvirt_failed(storage, "Cannot import cloned snapshot");
+            return libvirt_failed(storage, "Cannot define VM snapshot");
         virDomainSnapshotFree(imported);
     }
     return 0;
@@ -1573,7 +1583,7 @@ int lv_storage_clone(virDomainPtr domain, const char *name, vm_clone_tpm_t tpm,
         libvirt_failed(&storage, "Cannot define cloned VM");
         goto done;
     }
-    rc = define_snapshots(&storage, clone);
+    rc = define_snapshots(&storage, clone, storage.snapshots);
     if (rc == 0)
         rc = export_clone(&storage, clone, source_name, source_fd, &directory_mode);
     if (rc == 0) {
@@ -1610,12 +1620,56 @@ done:
     return rc;
 }
 
+static bool folder_contains(const char *folder, const char *path)
+{
+    size_t length = strlen(folder);
+    return strncmp(path, folder, length) == 0 && (path[length] == '/' || path[length] == '\0');
+}
+
+static const char *path_in_folder(const char *folder, const char *path, char **resolved)
+{
+    *resolved = NULL;
+    if (!path || path[0] != '/')
+        return NULL;
+    if (folder_contains(folder, path))
+        return path;
+    *resolved = realpath(path, NULL);
+    return *resolved && folder_contains(folder, *resolved) ? *resolved : NULL;
+}
+
+static bool xml_uses_folder(xmlNodePtr node, const char *folder)
+{
+    for (; node; node = node->next) {
+        char *resolved;
+        if (node->type == XML_TEXT_NODE) {
+            bool matches = path_in_folder(folder, (const char *)node->content, &resolved) != NULL;
+            free(resolved);
+            if (matches)
+                return true;
+        }
+        if (node->type != XML_ELEMENT_NODE)
+            continue;
+        for (xmlAttrPtr attr = node->properties; attr; attr = attr->next) {
+            xmlChar *value = xmlNodeListGetString(node->doc, attr->children, 1);
+            bool matches = path_in_folder(folder, (const char *)value, &resolved) != NULL;
+            free(resolved);
+            xmlFree(value);
+            if (matches)
+                return true;
+        }
+        if (xml_uses_folder(node->children, folder))
+            return true;
+    }
+    return false;
+}
+
 static int check_file_use(storage_t *storage, const struct stat *stat, const char *user)
 {
     for (size_t i = 0; i < storage->count; i++) {
         image_t *image = &storage->images[i];
         if (image->owned && !image->missing && same_file(&image->stat, stat))
-            return fail(storage, "Cannot delete %s. It is also used by %s.", image->source, user);
+            return fail(storage, "Cannot %s %s. It is also used by %s.",
+                        storage->rename_source ? "move" : "delete", image->source, user);
     }
     return 0;
 }
@@ -1782,7 +1836,10 @@ static int check_peer(storage_t *storage, virDomainPtr peer)
         xmlDocPtr xml = parse_xml(virDomainGetXMLDesc(peer, live ? 0 : VIR_DOMAIN_XML_INACTIVE));
         if (!xml)
             return fail(storage, "Cannot verify storage for %s", name);
-        int rc = check_domain_use(storage, xmlDocGetRootElement(xml), name, false);
+        xmlNodePtr root = xmlDocGetRootElement(xml);
+        int rc = storage->rename_source && xml_uses_folder(root, storage->rename_source)
+            ? fail(storage, "%s also uses files in the VM folder.", name)
+            : check_domain_use(storage, root, name, false);
         xmlFreeDoc(xml);
         if (rc < 0)
             return -1;
@@ -1797,8 +1854,13 @@ static int check_peer(storage_t *storage, virDomainPtr peer)
     for (int i = 0; i < count; i++) {
         if (rc == 0) {
             xmlDocPtr xml = parse_xml(virDomainSnapshotGetXMLDesc(snapshots[i], 0));
-            rc = xml ? check_snapshot_use(storage, xmlDocGetRootElement(xml), name)
-                     : fail(storage, "Cannot verify snapshot storage for %s", name);
+            xmlNodePtr root = xmlDocGetRootElement(xml);
+            if (!root)
+                rc = fail(storage, "Cannot verify snapshot storage for %s", name);
+            else if (storage->rename_source && xml_uses_folder(root, storage->rename_source))
+                rc = fail(storage, "%s has a snapshot that also uses files in the VM folder.", name);
+            else
+                rc = check_snapshot_use(storage, root, name);
             xmlFreeDoc(xml);
         }
         virDomainSnapshotFree(snapshots[i]);
@@ -1844,6 +1906,628 @@ static bool can_remove(image_t *image)
     bool accessible = parent && access(parent, W_OK | X_OK) == 0;
     free(parent);
     return accessible;
+}
+
+typedef struct {
+    int directory;
+    char *old_name;
+    char *new_name;
+    struct stat original;
+    bool saved;
+    bool installed;
+} rename_export_t;
+
+typedef struct {
+    storage_t *storage;
+    const char *old_name;
+    const char *new_name;
+    int folder;
+    int snapshots;
+    int stage;
+    rename_export_t *exports;
+    size_t count;
+} rename_plan_t;
+
+static const char *filename_of(const char *path)
+{
+    return strrchr(path, '/') + 1;
+}
+
+static int move_without_replace(int from, const char *old, int to, const char *new)
+{
+#if defined(__linux__)
+    return renameat2(from, old, to, new, RENAME_NOREPLACE);
+#elif defined(__APPLE__)
+    return renameatx_np(from, old, to, new, RENAME_EXCL);
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+static bool path_absent(int directory, const char *name)
+{
+    struct stat st;
+    return fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+}
+
+static bool has_vm_export(int parent, const char *folder, const char *filename)
+{
+    int fd = openat(parent, folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool found = !path_absent(fd, filename);
+    close(fd);
+    return found;
+}
+
+static int plan_image_names(rename_plan_t *plan)
+{
+    storage_t *storage = plan->storage;
+    size_t length = strlen(plan->old_name);
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        if (!folder_contains(storage->rename_source, image->source)) {
+            if (image->firmware)
+                continue; /* Libvirt-managed UEFI variables can stay at their existing path. */
+            return fail(storage, "Place the VM's disks and backing files in its named folder before renaming.");
+        }
+        const char *filename = image->source + strlen(storage->rename_source) + 1;
+        if (!*filename || strchr(filename, '/'))
+            return fail(storage, "Place the VM's disk files directly inside its named folder before renaming.");
+        const char *suffix = strncmp(filename, plan->old_name, length) == 0
+            ? filename + length : NULL;
+        bool named = suffix && (*suffix == '.' || *suffix == '-' || *suffix == '_');
+        image->destination = named ? str_fmt("%s/%s%s", storage->directory, plan->new_name, suffix)
+                                   : str_fmt("%s/%s", storage->directory, filename);
+        if (!image->destination)
+            return fail(storage, "Cannot allocate renamed disk paths");
+        if (named && !path_absent(plan->folder, filename_of(image->destination)))
+            return fail(storage, "A file named %s already exists in the VM folder", filename_of(image->destination));
+        image->owned = true; /* Verify that all files in the moved chain are private. */
+    }
+    return 0;
+}
+
+static char *renamed_path(rename_plan_t *plan, const char *text)
+{
+    storage_t *storage = plan->storage;
+    for (size_t i = 0; i < storage->count; i++) {
+        image_t *image = &storage->images[i];
+        if (image->destination && str_eq(text, image->source))
+            return strdup(image->destination);
+    }
+    return str_fmt("%s%s", storage->directory, text + strlen(storage->rename_source));
+}
+
+static int rewrite_xml_paths(rename_plan_t *plan, xmlNodePtr node)
+{
+    const char *source = plan->storage->rename_source;
+    for (; node; node = node->next) {
+        char *resolved;
+        if (node->type == XML_TEXT_NODE) {
+            const char *value = path_in_folder(source, (const char *)node->content, &resolved);
+            if (value) {
+                char *path = renamed_path(plan, value);
+                if (path)
+                    xmlNodeSetContent(node, BAD_CAST path);
+                free(resolved);
+                if (!path)
+                    return -1;
+                free(path);
+            } else {
+                free(resolved);
+            }
+        }
+        if (node->type != XML_ELEMENT_NODE)
+            continue;
+        for (xmlAttrPtr attr = node->properties; attr; attr = attr->next) {
+            xmlChar *value = xmlNodeListGetString(node->doc, attr->children, 1);
+            const char *match = path_in_folder(source, (const char *)value, &resolved);
+            if (match) {
+                char *path = renamed_path(plan, match);
+                bool ok = path && xmlSetNsProp(node, attr->ns, attr->name, BAD_CAST path);
+                free(path);
+                if (!ok) {
+                    free(resolved);
+                    xmlFree(value);
+                    return -1;
+                }
+            }
+            free(resolved);
+            xmlFree(value);
+        }
+        if (rewrite_xml_paths(plan, node->children) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int update_export_manifest(rename_plan_t *plan, json_t *manifest)
+{
+    char *name = str_fmt("%s.xml", plan->new_name);
+    int rc = name ? json_object_set_new(manifest, "domain", json_string(name)) : -1;
+    free(name);
+    if (rc == 0 && json_object_get(manifest, "directory"))
+        rc = json_object_set_new(manifest, "directory", json_string(plan->storage->directory));
+    return rc;
+}
+
+static int rename_xml_domain(rename_plan_t *plan, xmlNodePtr domain)
+{
+    if (!node_text_is(domain, "uuid", plan->storage->uuid))
+        return 0;
+    xmlNodePtr name = child(domain, "name");
+    if (name)
+        xmlNodeSetContent(name, BAD_CAST plan->new_name);
+    xmlNodePtr marker = clone_metadata(domain);
+    for (xmlNodePtr node = marker ? marker->children : NULL; node; node = node->next) {
+        if (node->type != XML_ELEMENT_NODE || node->ns != marker->ns)
+            continue;
+        xmlChar *value = xmlNodeGetContent(node);
+        if (xmlStrEqual(node->name, BAD_CAST "exports")) {
+            json_t *manifest = value ? json_loads((const char *)value, JSON_REJECT_DUPLICATES, NULL) : NULL;
+            char *json = update_export_manifest(plan, manifest) == 0 ? json_dumps(manifest, JSON_COMPACT) : NULL;
+            json_decref(manifest);
+            if (!json) {
+                xmlFree(value);
+                return -1;
+            }
+            /* JSON can contain literal ampersands in storage paths. */
+            xmlNodeSetContent(node, NULL);
+            xmlNodePtr text = xmlNewText(BAD_CAST json);
+            free(json);
+            if (!text || !xmlAddChild(node, text)) {
+                xmlFree(value);
+                return -1;
+            }
+        } else if (xmlStrEqual(node->name, BAD_CAST "file")) {
+            for (size_t i = 0; i < plan->storage->count; i++) {
+                image_t *image = &plan->storage->images[i];
+                if (image->destination && str_eq((const char *)value, filename_of(image->source))) {
+                    xmlNodeSetContent(node, NULL);
+                    xmlNodePtr text = xmlNewText(BAD_CAST filename_of(image->destination));
+                    if (!text || !xmlAddChild(node, text)) {
+                        xmlFree(value);
+                        return -1;
+                    }
+                    break;
+                }
+            }
+        }
+        xmlFree(value);
+    }
+    return 0;
+}
+
+static int rewrite_rename_xml(rename_plan_t *plan, xmlDocPtr xml)
+{
+    xmlNodePtr root = xmlDocGetRootElement(xml);
+    if (is_element(root, "domain") && rename_xml_domain(plan, root) < 0)
+        return -1;
+    if (is_element(root, "domainsnapshot"))
+        for (size_t i = 0; i < sizeof(snapshot_domain_tags) / sizeof(snapshot_domain_tags[0]); i++)
+            if (rename_xml_domain(plan, child(root, snapshot_domain_tags[i])) < 0)
+                return -1;
+    return rewrite_xml_paths(plan, root);
+}
+
+/* Stage replacement exports first. Keep their original files until the VM
+ * definition, snapshots and disk paths have all been updated. */
+static int stage_rename_export(rename_plan_t *plan, int directory, const char *old,
+                               const char *new, const struct stat *st, const char *contents)
+{
+    if (!contents || (!str_eq(old, new) && !path_absent(directory, new)))
+        return fail(plan->storage, "Cannot replace the VM export %s", new);
+    rename_export_t *exports = realloc(plan->exports, (plan->count + 1) * sizeof(*exports));
+    if (!exports)
+        return fail(plan->storage, "Cannot allocate rename exports");
+    plan->exports = exports;
+    rename_export_t *entry = &exports[plan->count];
+    *entry = (rename_export_t){.directory = directory, .old_name = strdup(old), .new_name = strdup(new),
+                               .original = *st};
+    char staged[32];
+    snprintf(staged, sizeof(staged), "new-%zu", plan->count++);
+    if (!entry->old_name || !entry->new_name)
+        return fail(plan->storage, "Cannot allocate an export filename");
+    return write_export(plan->storage, plan->stage, staged, contents, st);
+}
+
+static int stage_rename_xml(rename_plan_t *plan, int dir, const char *old, const char *new, bool domain)
+{
+    struct stat st;
+    xmlDocPtr doc = read_export_xml(dir, old, &st);
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    bool matches = domain ? is_element(root, "domain") && node_text_is(root, "name", plan->old_name) &&
+                            node_text_is(root, "uuid", plan->storage->uuid)
+                          : is_element(root, "domainsnapshot") &&
+                            node_text_is(child(root, "domain"), "uuid", plan->storage->uuid);
+    int rc = 0;
+    if (matches) {
+        xmlChar *text = NULL;
+        if (rewrite_rename_xml(plan, doc) == 0)
+            xmlDocDumpMemory(doc, &text, NULL);
+        rc = stage_rename_export(plan, dir, old, new, &st, (const char *)text);
+        xmlFree(text);
+    } else if (domain && !path_absent(dir, old)) {
+        rc = fail(plan->storage, "%s does not match this VM", old);
+    }
+    xmlFreeDoc(doc);
+    return rc;
+}
+
+static int stage_rename_exports(rename_plan_t *plan, const char *old_xml, const char *new_xml)
+{
+    if (stage_rename_xml(plan, plan->folder, old_xml, new_xml, true) < 0)
+        return -1;
+
+    plan->snapshots = openat(plan->folder, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (plan->snapshots < 0)
+        return errno == ENOENT ? 0 : fail(plan->storage, "Cannot open the VM's snapshot exports");
+    int scan = dup(plan->snapshots);
+    DIR *dir = scan < 0 ? NULL : fdopendir(scan);
+    if (!dir) {
+        if (scan >= 0)
+            close(scan);
+        return fail(plan->storage, "Cannot list the VM's snapshot exports");
+    }
+
+    int rc = 0;
+    while (rc == 0) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno)
+                rc = fail(plan->storage, "Cannot read the VM's snapshot exports");
+            break;
+        }
+        if (xml_export_name(entry->d_name))
+            rc = stage_rename_xml(plan, plan->snapshots, entry->d_name, entry->d_name, false);
+    }
+    closedir(dir);
+
+    struct stat st;
+    int fd = open_regular_export(plan->snapshots, EXPORT_MANIFEST, &st);
+    if (rc == 0 && fd >= 0) {
+        json_t *manifest = json_loadfd(fd, JSON_REJECT_DUPLICATES, NULL);
+        if (str_eq(json_string_value(json_object_get(manifest, "uuid")), plan->storage->uuid) &&
+            str_eq(json_string_value(json_object_get(manifest, "domain")), old_xml)) {
+            char *json = update_export_manifest(plan, manifest) == 0 ? json_dumps(manifest, JSON_COMPACT) : NULL;
+            rc = stage_rename_export(plan, plan->snapshots, EXPORT_MANIFEST, EXPORT_MANIFEST, &st, json);
+            free(json);
+        }
+        json_decref(manifest);
+    }
+    if (fd >= 0)
+        close(fd);
+    return rc;
+}
+
+static int install_rename_exports(rename_plan_t *plan)
+{
+    for (size_t i = 0; i < plan->count; i++) {
+        rename_export_t *entry = &plan->exports[i];
+        char original[32], staged[32];
+        snprintf(original, sizeof(original), "old-%zu", i);
+        snprintf(staged, sizeof(staged), "new-%zu", i);
+        struct stat st;
+        if (fstatat(entry->directory, entry->old_name, &st, AT_SYMLINK_NOFOLLOW) < 0 ||
+            !unchanged(&entry->original, &st))
+            return fail(plan->storage, "Export changed while preparing the rename: %s", entry->old_name);
+        if (move_without_replace(entry->directory, entry->old_name, plan->stage, original) < 0)
+            return fail(plan->storage, "Cannot set aside %s: %s", entry->old_name, strerror(errno));
+        entry->saved = true;
+        if (move_without_replace(plan->stage, staged, entry->directory, entry->new_name) < 0)
+            return fail(plan->storage, "Cannot install %s: %s", entry->new_name, strerror(errno));
+        entry->installed = true;
+    }
+    return 0;
+}
+
+static bool restore_rename_exports(rename_plan_t *plan)
+{
+    bool ok = true;
+    for (size_t i = plan->count; i > 0; i--) {
+        rename_export_t *entry = &plan->exports[i - 1];
+        char original[32];
+        snprintf(original, sizeof(original), "old-%zu", i - 1);
+        if (entry->installed && unlinkat(entry->directory, entry->new_name, 0) < 0)
+            ok = false;
+        if (entry->saved && move_without_replace(plan->stage, original, entry->directory, entry->old_name) < 0)
+            ok = false;
+    }
+    return ok;
+}
+
+static virDomainPtr define_rename_config(storage_t *storage, xmlDocPtr xml)
+{
+    xmlChar *data = NULL;
+    xmlDocDumpMemory(xml, &data, NULL);
+    virDomainPtr result = data ? virDomainDefineXMLFlags(storage->connection, (const char *)data,
+                                                        VIR_DOMAIN_DEFINE_VALIDATE) : NULL;
+    xmlFree(data);
+    return result;
+}
+
+static int clear_snapshot_metadata(storage_t *storage, virDomainPtr domain)
+{
+    virDomainSnapshotPtr *snapshots = NULL;
+    int count = virDomainListAllSnapshots(domain, &snapshots, VIR_DOMAIN_SNAPSHOT_LIST_TOPOLOGICAL);
+    if (count < 0)
+        return libvirt_failed(storage, "Cannot list snapshot metadata for rename");
+    int rc = 0;
+    for (int i = count - 1; i >= 0; i--) {
+        if (rc == 0 && virDomainSnapshotDelete(snapshots[i], VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY) < 0)
+            rc = libvirt_failed(storage, "Cannot replace snapshot metadata for rename");
+        virDomainSnapshotFree(snapshots[i]);
+    }
+    free(snapshots);
+    return rc;
+}
+
+static int save_rename_definition(rename_plan_t *plan, const char *name, xmlDocPtr xml)
+{
+    const struct stat mode = {.st_mode = 0600, .st_uid = geteuid(), .st_gid = getegid()};
+    xmlChar *text = NULL;
+    xmlDocDumpMemory(xml, &text, NULL);
+    int rc = text ? write_export(plan->storage, plan->stage, name, (const char *)text, &mode)
+                  : fail(plan->storage, "Cannot save recovery XML for rename");
+    xmlFree(text);
+    return rc;
+}
+
+int lv_storage_rename(virDomainPtr domain, const char *new_name, const char *const *locations,
+                      size_t location_count, char *error, size_t size)
+{
+    storage_t storage = {.connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
+                         .error = error, .error_size = size};
+    char *old_name = strdup(virDomainGetName(domain));
+    rename_plan_t plan = {.storage = &storage, .old_name = old_name, .new_name = new_name,
+                          .folder = -1, .snapshots = -1, .stage = -1};
+    char *parent = NULL, *source = NULL, *staging = NULL, *old_xml = NULL, *new_xml = NULL;
+    int parent_fd = -1, rc = -1;
+    bool renamed = false, moved = false, changed_config = false, undo_ok = true, stage_created = false;
+    virDomainPtr renamed_domain = NULL;
+    xmlDocPtr updated = NULL;
+    snapshot_t *snapshots = NULL;
+
+    if (!old_name || !valid_name(new_name) || str_eq(old_name, new_name)) {
+        fail(&storage, "Enter a different name with 1–128 letters, digits, dots, underscores or hyphens.");
+        goto done;
+    }
+    if (name_available(&storage, new_name) < 0 || load_storage(&storage, domain, false) < 0)
+        goto done;
+    if (virDomainHasManagedSaveImage(domain, 0) != 0 || virDomainListAllCheckpoints(domain, NULL, 0) != 0) {
+        fail(&storage, "Remove the VM's managed save or backup checkpoints before renaming.");
+        goto done;
+    }
+    if (virDomainGetUUIDString(domain, storage.uuid) < 0 || storage.first_disk == SIZE_MAX) {
+        fail(&storage, "Renaming requires a VM with a writable disk in its named folder.");
+        goto done;
+    }
+    source = parent_directory(storage.images[storage.first_disk].source);
+    storage.rename_source = source;
+    if (!source || !str_eq(filename_of(source), old_name)) {
+        fail(&storage, "Place the VM's disks in a dedicated folder named %s before renaming.", old_name);
+        goto done;
+    }
+    parent = parent_directory(source);
+    storage.directory = parent ? str_fmt("%s%s%s", parent, str_eq(parent, "/") ? "" : "/", new_name) : NULL;
+    parent_fd = parent ? open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    plan.folder = parent_fd < 0 ? -1 :
+        openat(parent_fd, old_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (!storage.directory || plan.folder < 0 || !path_absent(parent_fd, new_name)) {
+        fail(&storage, "Cannot open the VM folder or the destination %s already exists.", new_name);
+        goto done;
+    }
+    old_xml = str_fmt("%s.xml", old_name);
+    new_xml = str_fmt("%s.xml", new_name);
+    if (!old_xml || !new_xml) {
+        fail(&storage, "Cannot allocate VM export filenames");
+        goto done;
+    }
+    for (size_t i = 0; i < location_count; i++) {
+        char *root = *locations[i] ? realpath(locations[i], NULL) : NULL;
+        if (!root)
+            continue;
+        if (!str_eq(root, parent)) {
+            int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd >= 0 && (has_vm_export(fd, old_name, old_xml) || has_vm_export(fd, new_name, new_xml))) {
+                fail(&storage, "A VM export with the current or requested name exists in %s. Consolidate its exports first.", root);
+                close(fd);
+                free(root);
+                goto done;
+            }
+            if (fd >= 0)
+                close(fd);
+        }
+        free(root);
+    }
+#ifdef __linux__
+    struct statfs fs;
+    storage.mount_permissions = fstatfs(plan.folder, &fs) == 0 && fs.f_type == EXFAT_SUPER_MAGIC;
+#endif
+    if (plan_image_names(&plan) < 0 || check_shared_use(&storage, domain) < 0)
+        goto done;
+
+    updated = xmlCopyDoc(storage.domain, 1);
+    snapshots = calloc((size_t)storage.snapshot_count, sizeof(*snapshots));
+    if (!updated || rewrite_rename_xml(&plan, updated) < 0 || (storage.snapshot_count && !snapshots)) {
+        fail(&storage, "Cannot prepare the renamed VM definition.");
+        goto done;
+    }
+    for (int i = 0; i < storage.snapshot_count; i++) {
+        xmlNodePtr original = xmlDocGetRootElement(storage.snapshots[i].xml);
+        if (property_is(child(original, "memory"), "snapshot", "external")) {
+            fail(&storage, "Renaming snapshots with separate RAM save files is unsupported.");
+            goto done;
+        }
+        snapshots[i] = (snapshot_t){.xml = xmlCopyDoc(storage.snapshots[i].xml, 1),
+                                     .current = storage.snapshots[i].current};
+        if (!snapshots[i].xml || rewrite_rename_xml(&plan, snapshots[i].xml) < 0) {
+            fail(&storage, "Cannot prepare the renamed VM's snapshot metadata.");
+            goto done;
+        }
+    }
+
+    staging = str_fmt("%s/.qswm-rename-XXXXXX", parent);
+    if (!staging || !mkdtemp(staging)) {
+        fail(&storage, "Cannot stage the VM rename in %s: %s", parent, strerror(errno));
+        goto done;
+    }
+    stage_created = true;
+    plan.stage = open(staging, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (plan.stage < 0) {
+        fail(&storage, "Cannot open the rename staging directory");
+        goto done;
+    }
+    if (save_rename_definition(&plan, "domain.xml", storage.domain) < 0)
+        goto done;
+    for (int i = 0; i < storage.snapshot_count; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "snapshot-%d.xml", i);
+        if (save_rename_definition(&plan, name, storage.snapshots[i].xml) < 0)
+            goto done;
+    }
+    if (stage_rename_exports(&plan, old_xml, new_xml) < 0 || check_shut_off(&storage, domain) < 0)
+        goto done;
+
+    for (size_t i = 0; i < storage.count; i++) {
+        image_t *image = &storage.images[i];
+        struct stat st;
+        if (!image->missing && (lstat(image->source, &st) < 0 || !unchanged(&image->stat, &st))) {
+            fail(&storage, "Storage changed while preparing the rename: %s", image->source);
+            goto done;
+        }
+    }
+
+    if (virDomainRename(domain, new_name, 0) < 0) {
+        libvirt_failed(&storage, "Cannot rename the VM in libvirt");
+        goto done;
+    }
+    renamed = true;
+    if (move_without_replace(parent_fd, old_name, parent_fd, new_name) < 0) {
+        fail(&storage, "Cannot rename the VM folder: %s", strerror(errno));
+        goto done;
+    }
+    moved = true;
+    for (size_t i = 0; i < storage.count; i++) {
+        image_t *image = &storage.images[i];
+        if (!image->destination || image->missing ||
+            str_eq(filename_of(image->source), filename_of(image->destination)))
+            continue;
+        if (move_without_replace(plan.folder, filename_of(image->source), plan.folder,
+                                 filename_of(image->destination)) < 0) {
+            fail(&storage, "Cannot rename %s: %s", image->source, strerror(errno));
+            goto done;
+        }
+        image->created = true;
+    }
+    for (size_t i = 0; i < storage.count; i++) {
+        image_t *image = &storage.images[i];
+        if (image->backing == SIZE_MAX || !image->destination)
+            continue;
+        image_t *base = &storage.images[image->backing];
+        const char *relative = filename_of(base->destination);
+        if (str_eq(image->backing_file, relative))
+            continue;
+        image->rebased = true;
+        if (set_backing_file(image->destination, base->format, relative) < 0) {
+            fail(&storage, "Cannot update the backing filename for %s", image->destination);
+            goto done;
+        }
+    }
+    changed_config = true;
+    renamed_domain = define_rename_config(&storage, updated);
+    if (!renamed_domain) {
+        libvirt_failed(&storage, "Cannot update the renamed VM definition");
+        goto done;
+    }
+    /* Existing snapshot definitions still contain the old domain name.
+     * Libvirt accepts the rewritten definitions after removing their metadata. */
+    if (clear_snapshot_metadata(&storage, renamed_domain) < 0 ||
+        define_snapshots(&storage, renamed_domain, snapshots) < 0 || install_rename_exports(&plan) < 0)
+        goto done;
+    rc = 0;
+
+done:
+    if (rc < 0 && renamed) {
+        undo_ok = restore_rename_exports(&plan);
+        for (size_t i = 0; i < storage.count; i++) {
+            image_t *image = &storage.images[i];
+            if (image->rebased && set_backing_file(image->destination, storage.images[image->backing].format,
+                                                   image->backing_file) < 0)
+                undo_ok = false;
+        }
+        for (size_t i = 0; i < storage.count; i++) {
+            image_t *image = &storage.images[i];
+            if (image->created && move_without_replace(plan.folder, filename_of(image->destination),
+                                                       plan.folder, filename_of(image->source)) < 0)
+                undo_ok = false;
+        }
+        if (moved && move_without_replace(parent_fd, new_name, parent_fd, old_name) < 0)
+            undo_ok = false;
+        if (virDomainRename(renamed_domain ? renamed_domain : domain, old_name, 0) < 0) {
+            undo_ok = false;
+        } else if (changed_config) {
+            virDomainPtr restored = define_rename_config(&storage, storage.domain);
+            if (!restored || clear_snapshot_metadata(&storage, restored) < 0 ||
+                define_snapshots(&storage, restored, storage.snapshots) < 0)
+                undo_ok = false;
+            if (restored)
+                virDomainFree(restored);
+        }
+        if (!undo_ok) {
+            log_msg(LOG_ERROR, "VM rename rollback failed for %s, UUID %s. Recovery exports: %s",
+                    old_name, storage.uuid, staging);
+            fail(&storage, "Rename did not finish and rollback was incomplete. Inspect %s and %s.", source, staging);
+        }
+    }
+    for (size_t i = 0; i < plan.count; i++) {
+        if (undo_ok) {
+            char name[32];
+            snprintf(name, sizeof(name), "old-%zu", i);
+            unlinkat(plan.stage, name, 0);
+            snprintf(name, sizeof(name), "new-%zu", i);
+            unlinkat(plan.stage, name, 0);
+        }
+        free(plan.exports[i].old_name);
+        free(plan.exports[i].new_name);
+    }
+    if (plan.stage >= 0 && undo_ok) {
+        unlinkat(plan.stage, "domain.xml", 0);
+        for (int i = 0; i < storage.snapshot_count; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "snapshot-%d.xml", i);
+            unlinkat(plan.stage, name, 0);
+        }
+    }
+    if (plan.stage >= 0)
+        close(plan.stage);
+    if (stage_created && undo_ok && rmdir(staging) < 0)
+        log_msg(LOG_WARN, "Cannot remove rename staging directory %s: %s", staging, strerror(errno));
+    if (plan.snapshots >= 0)
+        close(plan.snapshots);
+    if (plan.folder >= 0)
+        close(plan.folder);
+    if (parent_fd >= 0)
+        close(parent_fd);
+    if (renamed_domain)
+        virDomainFree(renamed_domain);
+    if (snapshots)
+        for (int i = 0; i < storage.snapshot_count; i++)
+            xmlFreeDoc(snapshots[i].xml);
+    xmlFreeDoc(updated);
+    free(snapshots);
+    free(plan.exports);
+    free(old_xml);
+    free(new_xml);
+    free(staging);
+    free(source);
+    free(parent);
+    free(old_name);
+    free_storage(&storage);
+    return rc;
 }
 
 int lv_storage_delete(virDomainPtr domain, const char *const *locations,
