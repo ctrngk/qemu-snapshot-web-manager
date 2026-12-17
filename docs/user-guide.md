@@ -320,6 +320,8 @@ At clone time, qswm also exports the clone's definition to `<clone-name>.xml` an
 2. Click **Delete VM** on its row.
 3. Type the VM's exact name and submit. This permanently removes its libvirt definition, snapshot metadata, and owned storage.
 
+Deletion also removes matching XML exports from the VM's disk directory and its named folder under configured clone locations. qswm removes those VM folders once empty.
+
 qswm checks other domains on the same libvirt connection for references to those files, including references through snapshot and backing chains. If another domain uses an owned file, deletion stops before undefining the VM. Backing files that are only referenced as bases and have no ownership record are kept. This protects templates used to build linked VMs. A qswm clone records its private backing copies so those files can be removed with it.
 
 Storage checks are scoped to the configured libvirt connection. Coordinate any changes made through other libvirt clients or directly against the disk images while cloning or deleting.

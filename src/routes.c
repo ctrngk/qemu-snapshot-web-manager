@@ -470,7 +470,7 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
                                      "Choose an existing folder within a configured clone location or writable mounted volume.", NULL);
     } else {
         char *directory = NULL;
-        int rc = deleting ? backend->vm_delete(vm, uuid)
+        int rc = deleting ? backend->vm_delete(vm, uuid, clone_locations, clone_location_count)
                           : run_clone(backend, vm, uuid, name, tpm, location, &directory);
         if (rc != 0) {
             result = vm_storage_message(conn, MHD_HTTP_CONFLICT, lv_get_last_error(), "vmStateChanged");
@@ -479,7 +479,7 @@ static enum MHD_Result handle_vm_storage(struct MHD_Connection *conn, const char
             if (!deleting && vm_is_dirty(vm, VM_SHUTOFF))
                 dirty_state_mark_dirty(name);
             char *message = directory ? str_fmt("Clone saved in %s", directory) : NULL;
-            const char *fallback = deleting ? "VM and its owned disks deleted" : "VM cloned";
+            const char *fallback = deleting ? "VM and its owned storage deleted" : "VM cloned";
             result = vm_storage_message(conn, MHD_HTTP_OK,
                                         message ? message : fallback, "vmStateChanged");
             free(message);

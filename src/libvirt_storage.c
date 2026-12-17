@@ -1,11 +1,13 @@
 #include "libvirt_storage.h"
 #include "util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
 #include <libvirt/virterror.h>
 #include <libxml/parser.h>
+#include <limits.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1195,11 +1197,8 @@ done:
     return rc;
 }
 
-static int delete_clone_exports(const char *directory, const char *uuid, const char *inventory)
+static int delete_clone_exports(int folder, const char *directory, const char *uuid, const char *inventory)
 {
-    int folder = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (folder < 0)
-        return -1;
     int rc = 0;
     int snapshots = openat(folder, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (snapshots >= 0) {
@@ -1230,7 +1229,158 @@ static int delete_clone_exports(const char *directory, const char *uuid, const c
     } else if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP) {
         rc = -1;
     }
-    close(folder);
+    return rc;
+}
+
+static int open_regular_export(int directory, const char *name, struct stat *st)
+{
+    struct stat expected;
+    if (fstatat(directory, name, &expected, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISREG(expected.st_mode))
+        return -1;
+    int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, st) < 0 || !same_file(&expected, st)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static xmlDocPtr read_export_xml(int directory, const char *name, struct stat *st)
+{
+    int fd = open_regular_export(directory, name, st);
+    if (fd < 0)
+        return NULL;
+    xmlDocPtr xml = xmlReadFd(fd, NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    close(fd);
+    if (xml && (xml->intSubset || xml->extSubset)) {
+        xmlFreeDoc(xml);
+        return NULL;
+    }
+    return xml;
+}
+
+static bool node_text_is(xmlNodePtr parent, const char *name, const char *expected)
+{
+    xmlChar *value = xmlNodeGetContent(child(parent, name));
+    bool matches = xmlStrEqual(value, BAD_CAST expected);
+    xmlFree(value);
+    return matches;
+}
+
+static int unlink_verified_export(int directory, const char *name, const struct stat *original)
+{
+    struct stat st;
+    if (fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
+        return errno == ENOENT ? 0 : -1;
+    return unchanged(original, &st) ? unlink_export(directory, name) : -1;
+}
+
+static int remove_snapshot_exports(int directory, const char *domain_file, const char *uuid)
+{
+    int fd = openat(directory, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? 0 : -1;
+    DIR *snapshots = fdopendir(fd);
+    if (!snapshots) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = 0;
+    struct stat current_stat;
+    char current[PATH_MAX];
+    int current_fd = open_regular_export(fd, "current", &current_stat);
+    ssize_t current_size = current_fd < 0 ? -1 : read(current_fd, current, sizeof(current));
+    if (current_fd >= 0)
+        close(current_fd);
+    if (current_size > 0 && current_size < (ssize_t)sizeof(current)) {
+        if (current[current_size - 1] == '\n')
+            current_size--;
+        current[current_size] = '\0';
+    } else {
+        current[0] = '\0';
+    }
+    bool has_current = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(snapshots);
+        if (!entry) {
+            if (errno)
+                rc = -1;
+            break;
+        }
+        if (!xml_export_name(entry->d_name))
+            continue;
+        struct stat st;
+        xmlDocPtr xml = read_export_xml(fd, entry->d_name, &st);
+        xmlNodePtr snapshot = xmlDocGetRootElement(xml);
+        if (is_element(snapshot, "domainsnapshot") && node_text_is(child(snapshot, "domain"), "uuid", uuid)) {
+            has_current |= *current && node_text_is(snapshot, "name", current);
+            if (unlink_verified_export(fd, entry->d_name, &st) < 0)
+                rc = -1;
+        }
+        xmlFreeDoc(xml);
+    }
+
+    struct stat st;
+    int manifest_fd = open_regular_export(fd, EXPORT_MANIFEST, &st);
+    if (manifest_fd >= 0) {
+        json_t *manifest = json_loadfd(manifest_fd, JSON_REJECT_DUPLICATES, NULL);
+        close(manifest_fd);
+        if (str_eq(json_string_value(json_object_get(manifest, "uuid")), uuid) &&
+            str_eq(json_string_value(json_object_get(manifest, "domain")), domain_file) &&
+            unlink_verified_export(fd, EXPORT_MANIFEST, &st) < 0)
+            rc = -1;
+        json_decref(manifest);
+    }
+    if (has_current && rc == 0 && unlink_verified_export(fd, "current", &current_stat) < 0)
+        rc = -1;
+    closedir(snapshots);
+    if (rc == 0 && unlinkat(directory, "snapshots", AT_REMOVEDIR) < 0 &&
+        errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+        rc = -1;
+    return rc;
+}
+
+static int cleanup_vm_directory(const char *path, const char *name, const char *uuid,
+                                bool disk_directory, bool clone_directory, const char *inventory)
+{
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0)
+        return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? 0 : -1;
+    char *filename = str_fmt("%s.xml", name);
+    if (!filename) {
+        close(directory);
+        return -1;
+    }
+
+    /* Host backups can export a definition and snapshots independently of qswm. */
+    struct stat definition_stat;
+    xmlDocPtr xml = read_export_xml(directory, filename, &definition_stat);
+    xmlNodePtr root = xmlDocGetRootElement(xml);
+    bool matches = is_element(root, "domain") && node_text_is(root, "name", name) &&
+                   node_text_is(root, "uuid", uuid);
+    xmlFreeDoc(xml);
+    int rc = clone_directory ? delete_clone_exports(directory, path, uuid, inventory) : 0;
+    if (matches) {
+        if (remove_snapshot_exports(directory, filename, uuid) < 0)
+            rc = -1;
+        if (unlink_verified_export(directory, filename, &definition_stat) < 0)
+            rc = -1;
+    }
+    free(filename);
+
+    bool dedicated = disk_directory && str_eq(strrchr(path, '/') + 1, name);
+    if (rc == 0 && (matches || dedicated || clone_directory)) {
+        struct stat opened, current;
+        if (fstat(directory, &opened) < 0 || lstat(path, &current) < 0 || !same_file(&opened, &current))
+            rc = -1;
+        else if (rmdir(path) < 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+            rc = -1;
+    }
+    close(directory);
     return rc;
 }
 
@@ -1438,8 +1588,11 @@ done:
             fail(&storage, "Clone failed and could not be undone. Inspect %s in libvirt and %s.",
                  name, storage.directory);
         } else {
-            if (delete_clone_exports(storage.directory, storage.uuid, NULL) < 0)
+            int folder = open(storage.directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (folder < 0 || delete_clone_exports(folder, storage.directory, storage.uuid, NULL) < 0)
                 log_msg(LOG_ERROR, "Cannot remove partial clone exports in %s", storage.directory);
+            if (folder >= 0)
+                close(folder);
             for (size_t i = 0; i < storage.count; i++)
                 if (storage.images[i].created && unlink(storage.images[i].destination) < 0)
                     log_msg(LOG_ERROR, "Cannot remove partial clone file %s: %s",
@@ -1693,7 +1846,8 @@ static bool can_remove(image_t *image)
     return accessible;
 }
 
-int lv_storage_delete(virDomainPtr domain, char *error, size_t size)
+int lv_storage_delete(virDomainPtr domain, const char *const *locations,
+                      size_t location_count, char *error, size_t size)
 {
     storage_t storage = {
         .connection = virDomainGetConnect(domain), .first_disk = SIZE_MAX,
@@ -1702,6 +1856,10 @@ int lv_storage_delete(virDomainPtr domain, char *error, size_t size)
     int rc = -1;
     if (load_storage(&storage, domain, false) < 0)
         goto done;
+    if (virDomainGetUUIDString(domain, storage.uuid) < 0) {
+        libvirt_failed(&storage, "Cannot read the VM UUID");
+        goto done;
+    }
     load_clone_backing(&storage);
     if (check_shared_use(&storage, domain) < 0)
         goto done;
@@ -1749,25 +1907,38 @@ int lv_storage_delete(virDomainPtr domain, char *error, size_t size)
                           image->source);
         }
     }
-    xmlNodePtr marker = clone_metadata(root);
-    if (rc == 0 && marker && storage.first_disk != SIZE_MAX) {
-        char *directory = parent_directory(storage.images[storage.first_disk].source);
-        if (directory) {
-            char uuid[VIR_UUID_STRING_BUFLEN];
+    const char *name = virDomainGetName(domain);
+    if (rc == 0 && !strchr(name, '/') && !str_eq(name, ".") && !str_eq(name, "..")) {
+        xmlNodePtr marker = clone_metadata(root);
+        if (storage.first_disk != SIZE_MAX) {
+            char *disk_directory = parent_directory(storage.images[storage.first_disk].source);
+            char *vm_directory = source_vm_directory(&storage, name);
             xmlChar *inventory = NULL;
-            for (xmlNodePtr node = xmlFirstElementChild(marker); node; node = xmlNextElementSibling(node)) {
+            for (xmlNodePtr node = marker ? xmlFirstElementChild(marker) : NULL;
+                 node; node = xmlNextElementSibling(node)) {
                 if (node->ns == marker->ns && xmlStrEqual(node->name, BAD_CAST "exports")) {
                     inventory = xmlNodeGetContent(node);
                     break;
                 }
             }
-            if (virDomainGetUUIDString(domain, uuid) < 0 ||
-                delete_clone_exports(directory, uuid, (const char *)inventory) < 0)
-                rc = fail(&storage, "The VM was deleted. Some export files could not be removed in %s.",
-                          directory);
-            else
-                rmdir(directory);  /* Only succeed if the clone directory is empty. */
+            if (!disk_directory || !vm_directory)
+                rc = fail(&storage, "The VM was deleted. Cannot determine its export directory.");
+            else if (cleanup_vm_directory(disk_directory, name, storage.uuid, true, marker != NULL,
+                                          (const char *)inventory) < 0)
+                rc = fail(&storage, "The VM was deleted. Some exports or folders remain in %s.", disk_directory);
+            if (vm_directory && !str_eq(vm_directory, disk_directory) &&
+                cleanup_vm_directory(vm_directory, name, storage.uuid, true, false, NULL) < 0 && rc == 0)
+                rc = fail(&storage, "The VM was deleted. Some exports or folders remain in %s.", vm_directory);
             xmlFree(inventory);
+            free(disk_directory);
+            free(vm_directory);
+        }
+        for (size_t i = 0; i < location_count; i++) {
+            if (!*locations[i])
+                continue;
+            char *directory = str_fmt("%s/%s", locations[i], name);
+            if ((!directory || cleanup_vm_directory(directory, name, storage.uuid, false, false, NULL) < 0) && rc == 0)
+                rc = fail(&storage, "The VM was deleted. Some exports or folders remain under %s.", locations[i]);
             free(directory);
         }
     }

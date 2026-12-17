@@ -1,6 +1,7 @@
 #ifndef VM_BACKEND_H
 #define VM_BACKEND_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "snapshot.h"
 
@@ -80,7 +81,8 @@ typedef struct vm_backend {
     int  (*vm_clone)(const char *vm_name, const char *uuid, const char *new_name,
                      vm_clone_tpm_t tpm, const char *location, char **directory,
                      vm_clone_progress_fn progress);
-    int  (*vm_delete)(const char *vm_name, const char *uuid);
+    int  (*vm_delete)(const char *vm_name, const char *uuid,
+                      const char *const *locations, size_t location_count);
 
     /* Snapshot operations */
     int  (*list_snapshots)(const char *vm_name, snapshot_node_t **tree);

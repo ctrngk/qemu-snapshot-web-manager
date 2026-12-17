@@ -273,7 +273,7 @@ char *render_vm_storage_form(const char *name, const char *uuid, int deleting, i
         display_name, deleting, escaped_uuid);
     if (deleting) {
         sb_appendf(&sb,
-            "<p>This permanently removes the VM, its snapshot history and its owned disks.</p>"
+            "<p>This permanently removes the VM, its snapshot history, owned disks and matching exports. Empty VM folders are also removed.</p>"
             "<div class=\"form-group\"><label for=\"vm-storage-name\">Type %s to confirm</label>"
             "<input id=\"vm-storage-name\" name=\"confirm_name\" required autocomplete=\"off\"></div>",
             display_name);

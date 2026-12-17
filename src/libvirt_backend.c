@@ -2839,12 +2839,13 @@ static int lv_clone_vm(const char *name, const char *uuid, const char *new_name,
     return rc;
 }
 
-static int lv_delete_vm(const char *name, const char *uuid)
+static int lv_delete_vm(const char *name, const char *uuid,
+                        const char *const *locations, size_t location_count)
 {
     virDomainPtr dom = lv_lookup_storage_domain(name, uuid);
     if (!dom)
         return -1;
-    int rc = lv_storage_delete(dom, lv_last_error, sizeof(lv_last_error));
+    int rc = lv_storage_delete(dom, locations, location_count, lv_last_error, sizeof(lv_last_error));
     virDomainFree(dom);
     return rc;
 }
