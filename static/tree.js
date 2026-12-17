@@ -47,6 +47,7 @@ function loadSnapshotTree(vmName, forceRefresh) {
             return r.text();
         })
         .then(function(text) {
+            if (vmName !== window.currentVm) return;
             // Smart diff: skip re-render if data hasn't changed
             if (text === _lastTreeJson && !forceRefresh) return;
             _lastTreeJson = text;
@@ -59,6 +60,7 @@ function loadSnapshotTree(vmName, forceRefresh) {
             renderTree(data);
         })
         .catch(function(err) {
+            if (vmName !== window.currentVm) return;
             container.innerHTML =
                 '<p class="placeholder" style="color:var(--color-danger)">' +
                 'Error loading snapshots: ' + err.message + '</p>';
@@ -70,6 +72,17 @@ function showEmptyState(container) {
     container.innerHTML =
         '<p class="placeholder" style="text-align:center;margin-top:3rem">' +
         'No snapshots. Click \'+ New Snapshot\' to create one.</p>';
+    updateCreateSnapshotButton(true);
+}
+
+function updateCreateSnapshotButton(available) {
+    var button = document.getElementById('btn-create-snap');
+    if (!button) return;
+    button.disabled = !available;
+    button.title = available
+        ? 'Create a new snapshot from current state'
+        : 'No unsaved changes — current state is identical to snapshot';
+    button.classList.toggle('btn-disabled', !available);
 }
 
 // ── Tree rendering ─────────────────────────────────────────────────
@@ -367,18 +380,7 @@ function renderTree(data) {
     var csNode = root.descendants().find(function(d) {
         return d.data.type === 'current-state';
     });
-    var createBtn = document.getElementById('btn-create-snap');
-    if (createBtn && csNode) {
-        if (csNode.data.isDirty) {
-            createBtn.disabled = false;
-            createBtn.title = 'Create a new snapshot from current state';
-            createBtn.classList.remove('btn-disabled');
-        } else {
-            createBtn.disabled = true;
-            createBtn.title = 'No unsaved changes — current state is identical to snapshot';
-            createBtn.classList.add('btn-disabled');
-        }
-    }
+    if (csNode) updateCreateSnapshotButton(csNode.data.isDirty);
 
     // Restore selection after re-render (for smart refresh)
     if (_selectedSnapId) {
